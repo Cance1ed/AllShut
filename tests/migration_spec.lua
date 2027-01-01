@@ -43,7 +43,7 @@ eq(AllShutDB.dedupeMinutes, 25, "dedupeMinutes migrated from AdTidyDB")
 eq(AllShutDB.tabName, "广告专区", "tabName migrated from AdTidyDB")
 eq(AllShutDB.cityOnlyBubbles, true, "cityOnlyBubbles defaults on when migrating old settings")
 eq(AllShutDB.announced, true, "announced migrated from AdTidyDB")
-eq(AllShutDB.diagSweep, 42, "legacy diagnostics carried over without error")
+eq(AllShutDB.diagSweep, nil, "old bubble diagnostics are dropped from the saved file")
 check(_G.AdTidyDB == nil, "legacy AdTidyDB global cleared so only AllShutDB is saved")
 
 print("-- custom tab name created directly after migration")

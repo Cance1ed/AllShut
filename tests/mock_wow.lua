@@ -10,6 +10,7 @@ local M = {
     now = 1000,       -- simulated epoch seconds (time())
     getTime = 1000,   -- simulated monotonic client time (GetTime())
     timers = {},
+    frames = {},      -- every frame made by CreateFrame, for OnUpdate
     events = {},
     filters = {},
     windows = {},
@@ -21,6 +22,7 @@ local M = {
     bubblesForbidden = false,
     bubbleDisplayText = nil,
     zone = "铁炉堡",   -- GetZoneText(); capital city by default for bubble tests
+    chatLocked = false, -- chat text is kept from addons (boss fights, instances)
 }
 
 local function noop() end
@@ -63,27 +65,27 @@ function Widget:SetWidth(w) self._w = w end
 function Widget:SetHeight(h) self._h = h end
 function Widget:SetAlpha(a) self._alpha = a end
 function Widget:GetAlpha() return self._alpha or 1 end
+function Widget:SetShown(shown) if shown then self:Show() else self:Hide() end end
+function Widget:SetAtlas(atlas) self._atlas = atlas end
 
 local function NewWidget(kind, name, parent, template)
     local w = setmetatable({
         _kind = kind, _name = name, _parent = parent, _template = template,
         _scripts = {}, _shown = true,
     }, Widget)
-    if kind == "CheckButton" then
-        w.Text = NewWidget("FontString", nil, w)
-        w._checked = false
+    if kind == "Button" or kind == "CheckButton" then
+        w._enabled, w._checked = true, false
+        function w:SetEnabled(v) self._enabled = v and true or false end
+        function w:IsEnabled() return self._enabled end
+        function w:SetText(t) self._text = t end
+        function w:GetText() return self._text end
         function w:SetChecked(v) self._checked = v and true or false end
         function w:GetChecked() return self._checked end
-        function w:SetHitRectInsets(...) self._hit = { ... } end
     elseif kind == "EditBox" then
         w._text = ""
         function w:SetText(t) self._text = t or "" end
         function w:GetText() return self._text end
-        function w:SetAutoFocus(v) self._auto = v end
-        function w:SetMaxLetters(n) self._max = n end
-        function w:SetNumeric(v) self._numeric = v end
-        function w:SetTextInsets(...) self._insets = { ... } end
-        function w:SetFontObject(f) self._font = f end
+        function w:HasFocus() return self._focus == true end
         function w:ClearFocus()
             local had = self._focus
             self._focus = false
@@ -92,14 +94,9 @@ local function NewWidget(kind, name, parent, template)
         function w:SetFocus() self._focus = true end
     elseif kind == "FontString" then
         w._text = ""
-        function w:SetText(t) self._text = t or "" end
+        function w:SetText(t) self._text = tostring(t or "") end
         function w:GetText() return self._text end
-        function w:GetStringWidth() return #(self._text or "") * 8 end
-        function w:SetFontObject(f) self._font = f end
-        function w:SetWidth(n) self._w = n end
-    elseif kind == "Button" or kind == "CheckButton" then
-        function w:SetText(t) self._text = t end
-        function w:GetText() return self._text end
+        function w:SetTextColor(r, g, b) self._color = { r, g, b } end
     end
     -- Cosmetic methods become harmless no-ops.
     setmetatable(w, {
@@ -114,19 +111,41 @@ local function NewWidget(kind, name, parent, template)
     return w
 end
 
+-- The parts of Blizzard templates that the options panel works with.
+local function AddTemplateParts(w, template)
+    if template == "InputBoxTemplate" then
+        w.Left, w.Right = NewWidget("Texture", nil, w), NewWidget("Texture", nil, w)
+        w.Middle = NewWidget("Texture", nil, w)
+    elseif template == "MinimalSliderWithSteppersTemplate" then
+        local callbacks = {}
+        function w:Init(value, low, high, steps, formatters)
+            self._value, self._low, self._high, self._formatters = value, low, high, formatters
+        end
+        function w:SetValue(value)
+            value = math.max(self._low, math.min(self._high, value))
+            if value == self._value then return end
+            self._value = value
+            for owner, fn in pairs(callbacks) do fn(owner, value) end
+        end
+        function w:GetLabel()
+            return self._formatters[MinimalSliderWithSteppersMixin.Label.Right](self._value)
+        end
+        function w:RegisterCallback(event, fn, owner)
+            assert(event == "OnValueChanged", "unknown slider event")
+            callbacks[owner] = fn
+        end
+        function w:SetEnabled(v) self._enabled = v end
+    end
+end
+
 function M.CreateFrame(kind, name, parent, template)
     local w = NewWidget(kind, name, parent, template)
     if name then _G[name] = w end
-    if kind == "Frame" and template == nil and name == nil then
-        -- plain event frame
-    end
+    M.frames[#M.frames + 1] = w
+    AddTemplateParts(w, template)
+    function w:CreateFontString() return NewWidget("FontString", nil, self) end
+    function w:CreateTexture() return NewWidget("Texture", nil, self) end
     if kind == "Frame" then
-        function w:CreateFontString(fsName, layer, fsTemplate)
-            local fs = NewWidget("FontString", fsName, self)
-            if fsName then _G[fsName] = fs end
-            return fs
-        end
-        function w:CreateTexture() return NewWidget("Texture", nil, self) end
         function w:RegisterEvent(ev)
             M.events[ev] = M.events[ev] or {}
             table.insert(M.events[ev], self)
@@ -139,13 +158,25 @@ function M.CreateFrame(kind, name, parent, template)
         end
         function w:UnregisterAllEvents() end
     end
-    if kind == "Button" and template == "UIPanelCloseButton" then
-        w._close = true
-    end
     return w
 end
 
+-- What adding or removing a message group does to the events of a chat frame.
+local function RegisterGroup(frame, group)
+    for _, event in ipairs(ChatTypeGroup[group]) do frame:RegisterEvent(event) end
+end
+
+local function UnregisterGroup(frame, group)
+    for _, event in ipairs(ChatTypeGroup[group]) do frame:UnregisterEvent(event) end
+end
+
 function M.FireEvent(event, ...)
+    if event == "UPDATE_CHAT_WINDOWS" then
+        -- Every chat frame registers its saved message groups again.
+        for _, win in pairs(M.windows) do
+            for group in pairs(win.groups) do RegisterGroup(win.frame, group) end
+        end
+    end
     local list = M.events[event] or {}
     local copy = {}
     for i = 1, #list do copy[i] = list[i] end
@@ -164,6 +195,15 @@ function M.C_TimerAfter(delay, fn)
     table.insert(M.timers, { due = M.now + (delay or 0), fn = fn, seq = #M.timers + 1 })
 end
 
+-- One rendered frame: OnUpdate of every shown frame.
+function M.RunFrame(dt)
+    for i = 1, #M.frames do
+        local f = M.frames[i]
+        if f._scripts.OnUpdate and f._shown then f._scripts.OnUpdate(f, dt or 0) end
+    end
+end
+
+-- Moves the clock, runs the timers that are due and renders one frame.
 function M.Advance(dt)
     M.now = M.now + dt
     M.getTime = M.getTime + dt
@@ -184,6 +224,7 @@ function M.Advance(dt)
             t.fn()
         end
     end
+    M.RunFrame(dt)
 end
 
 function M.FlushTimers()
@@ -228,8 +269,12 @@ local function NewChatFrame(id)
         _id = id,
         channelList = {},
         added = {},
+        registered = { CHAT_MSG_CHANNEL = true, CHAT_MSG_COMMUNITIES_CHANNEL = true },
     }
     function cf:GetID() return self._id end
+    function cf:RegisterEvent(event) self.registered[event] = true end
+    function cf:UnregisterEvent(event) self.registered[event] = nil end
+    function cf:IsEventRegistered(event) return self.registered[event] == true end
     function cf:AddMessage(text, r, g, b)
         table.insert(self.added, { text = text, r = r, g = g, b = b })
     end
@@ -241,9 +286,10 @@ function M.AddWindow(id, name, docked, groups, channels)
         id = id, active = true, name = name, docked = docked, shown = (id == 1) and 1 or 0,
         locked = 1, groups = groups or {}, channels = channels or {},
         lines = {},
-        frame = NewChatFrame(id),
+        frame = _G["ChatFrame" .. id] or NewChatFrame(id),   -- the client reuses its frames
     }
     win.frame.messageTypeList = win.groups
+    for group in pairs(win.groups) do RegisterGroup(win.frame, group) end
     UpdateFrameChannels(win)
     -- Mirror ChatFrameMixin:AddChannel / RemoveChannel on the frame itself.
     function win.frame:AddChannel(name)
@@ -261,9 +307,11 @@ function M.AddWindow(id, name, docked, groups, channels)
     end
     function win.frame:AddMessageGroup(group)
         win.groups[group] = true
+        RegisterGroup(self, group)
     end
     function win.frame:RemoveMessageGroup(group)
         win.groups[group] = nil
+        UnregisterGroup(self, group)
     end
     M.windows[id] = win
     _G["ChatFrame" .. id] = win.frame
@@ -359,17 +407,8 @@ function M.RemoveChatWindowMessages(id, group)
     if win then win.groups[group] = nil end
 end
 
-function M.ChatFrame_AddMessageGroup(frame, group)
-    for _, win in pairs(M.windows) do
-        if win.frame == frame then win.groups[group] = true end
-    end
-end
-
-function M.ChatFrame_RemoveMessageGroup(frame, group)
-    for _, win in pairs(M.windows) do
-        if win.frame == frame then win.groups[group] = nil end
-    end
-end
+function M.ChatFrame_AddMessageGroup(frame, group) frame:AddMessageGroup(group) end
+function M.ChatFrame_RemoveMessageGroup(frame, group) frame:RemoveMessageGroup(group) end
 
 function M.GetChatWindowChannels(id)
     local win = M.windows[id]
@@ -458,11 +497,11 @@ local function BubbleFont(text)
 end
 
 -- Add a simulated engine chat bubble (outer frame with no regions + one child
--- carrying the FontString, as in live 12.1).
+-- carrying the FontString as .String, see ChatBubbleTemplates.xml).
 function M.AddBubble(text, forbidden)
     local shown = M.bubbleDisplayText and M.bubbleDisplayText(text) or text
     local font = BubbleFont(shown)
-    local child = { _shown = true, _hideCount = 0, _showCount = 0, _alpha = 1 }
+    local child = { String = font, _shown = true, _hideCount = 0, _showCount = 0, _alpha = 1 }
     function child:GetRegions() return font end
     function child:GetObjectType() return "Frame" end
     function child:IsForbidden() return false end
@@ -536,6 +575,15 @@ function M.AddBubble(text, forbidden)
     return bubble
 end
 
+-- Starts or ends the state in which chat text is secret. The client announces
+-- it before it starts and after it has ended.
+function M.LockChat(locked)
+    local kind, state = Enum.AddOnRestrictionType.Chat, Enum.AddOnRestrictionState
+    if not locked then M.chatLocked = false end
+    M.FireEvent("ADDON_RESTRICTION_STATE_CHANGED", kind, locked and state.Activating or state.Inactive)
+    M.chatLocked = locked
+end
+
 function M.Deliver(event, msg, sender, channelName)
     -- Separate delivers represent separate incoming chat events, one second
     -- apart on the client clock; all frame callbacks of ONE deliver share the
@@ -550,9 +598,10 @@ function M.Deliver(event, msg, sender, channelName)
     local eventType = event:gsub("^CHAT_MSG_", "")
     for id = 1, 10 do
         local win = M.windows[id]
-        if win and win.active then
+        if win and win.active and win.frame:IsEventRegistered(event) then
             local hidden, replacement = false, nil
-            local list = M.filters[event] or {}
+            -- Addon filters are skipped for secret text.
+            local list = not M.chatLocked and M.filters[event] or {}
             local zoneID = (channelName and JoinedZone(channelName)) or 0
             for i = 1, #list do
                 -- Match the real event argument layout after msg:
@@ -565,15 +614,9 @@ function M.Deliver(event, msg, sender, channelName)
                 if r1 == false and type(r2) == "string" then replacement = r2 end
             end
             if not hidden then
-                local eligible
-                if eventType == "CHANNEL" then
-                    eligible = channelName ~= nil and win.channels[channelName] ~= nil
-                elseif eventType == "EMOTE" or eventType == "TEXT_EMOTE" then
-                    eligible = win.groups["SAY"] == true or win.groups[eventType] == true
-                else
-                    eligible = win.groups[eventType] == true
-                end
-                if eligible then
+                -- Channel chat reaches every frame, which checks its channel list.
+                local isChannel = eventType == "CHANNEL" or eventType == "COMMUNITIES_CHANNEL"
+                if not isChannel or (channelName and win.channels[channelName]) then
                     local line = {
                         event = event, sender = sender, msg = replacement or msg,
                         channel = channelName,
@@ -611,13 +654,32 @@ function M.Install()
     _G.UIParent.GetChildren = function(self)
         return unpack(M.uiparentChildren)
     end
+    _G.UIParent.GetNumChildren = function(self) return #M.uiparentChildren end
     _G.UISpecialFrames = {}
     _G.SlashCmdList = {}
-    _G.GameFontNormalLarge = {}
-    _G.GameFontHighlightSmall = {}
     _G.GameFontHighlight = {}
     _G.GameFontNormal = {}
-    _G.ChatFontNormal = {}
+    _G.PlaySound = noop
+    _G.SOUNDKIT = {}
+    _G.C_AddOns = { GetAddOnMetadata = function() return "0.0.0" end }
+    _G.Enum = {
+        AddOnRestrictionType = { Combat = 0, Encounter = 1, ChallengeMode = 2, PvPMatch = 3, Map = 4, Chat = 5 },
+        AddOnRestrictionState = { Inactive = 0, Activating = 1, Active = 2 },
+    }
+    M.chatLocked = false
+    _G.C_ChatInfo = { InChatMessagingLockdown = function() return M.chatLocked end }
+    -- The emotes are bundled with SAY here, as in some client builds.
+    _G.ChatTypeGroup = {
+        SAY = { "CHAT_MSG_SAY", "CHAT_MSG_EMOTE", "CHAT_MSG_TEXT_EMOTE" },
+        YELL = { "CHAT_MSG_YELL" }, CHANNEL = { "CHAT_MSG_CHANNEL_NOTICE" },
+        PARTY = { "CHAT_MSG_PARTY" }, RAID = { "CHAT_MSG_RAID" }, GUILD = { "CHAT_MSG_GUILD" },
+        WHISPER = { "CHAT_MSG_WHISPER" }, SYSTEM = { "CHAT_MSG_SYSTEM" },
+    }
+    _G.MinimalSliderWithSteppersMixin = {
+        Label = { Left = 1, Right = 2, Top = 3, Min = 4, Max = 5 },
+        Event = { OnValueChanged = "OnValueChanged" },
+    }
+    _G.CreateMinimalSliderFormatter = function(label, format) return format end
     _G.Constants = { ChatFrameConstants = { MaxChatWindows = 10 } }
     _G.issecretvalue = function() return false end
     _G.strtrim = function(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
@@ -675,6 +737,7 @@ function M.Install()
         { id = 6, name = "互助切位面", zone = 0 },
     }
 
+    for id = 1, 10 do _G["ChatFrame" .. id] = nil end
     local mainChannels = {}
     for i = 1, #M.joinedChannels do
         mainChannels[M.joinedChannels[i].name] = M.joinedChannels[i].zone

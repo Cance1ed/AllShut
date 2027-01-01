@@ -1,5 +1,31 @@
 # AllShut 更新日志 / Changelog
 
+## 1.8.0 — 2027-01-01
+
+### 中文
+
+- 大幅降低内存占用：重写了聊天处理和气泡拦截，几乎不再产生临时数据。离线模拟 14 分钟繁忙聊天，累计分配从约 68 MB 降到约 1.3 MB；取消每 0.5 秒一次的气泡扫描，没有喊话需要隐藏时气泡部分完全不运行。
+- 重新设计设置面板：左侧四页（识别范围、去重与精简、喊话气泡、独立标签），总开关、运行状态和本次统计固定在顶部；每个选项都有一句说明，整行可点；重复判定时间改为滑块；标签名不可用时，直接在输入框下方说明原因。
+- 修复普通聊天混进独立标签的问题：在副本、团本和战场里，游戏不让插件读取聊天，过滤会被整个跳过，标签就收下了所有消息。现在标签在这些地方自动暂停接收，离开后恢复；期间广告留在原来的聊天栏，面板顶部会显示「已暂停」。
+- 修复把群组（社区）聊天加进聊天栏后，群组消息全部出现在独立标签里的问题。
+- 自定义关键词现在只要出现就会移走消息。以前像组队、提问或收购的消息会被漏掉，例如关键词设为「金团」时的 `MC金团 来治疗 4=1`。
+- 关闭「包括「说」频道」后，被搬走的「喊」仍会隐藏气泡（以前整个气泡拦截会一起失效）。
+- 修正误判：`水3队`、`开门3队` 这类数字后接「队 / 马 / 门 / 项」的话不再被当成价格，`1金水` 现在能识别为卖水。
+- 修正消息里带竖线 `|` 时，精简后丢字的问题。
+- 修正皮肤插件（如 EllesmereUI）稍晚画出的气泡偶尔没有隐藏的问题。
+
+### English
+
+- Much lower memory use: chat processing and bubble hiding were rewritten and create almost no temporary data. An offline simulation of 14 busy minutes went from about 68 MB to about 1.3 MB of total allocations. The twice-a-second bubble scan is gone; nothing runs for bubbles while there is nothing to hide.
+- Redesigned options panel: four pages on the left (Detection, Dedupe & Simplify, Speech Bubbles, Ad Tab) with the main switch, current state and session counters always on top. Every option has a one-line explanation and a fully clickable row, the repeat time is a slider, and an unusable tab name is explained right below its box.
+- Fixed ordinary chat showing up in the ad tab. In dungeons, raids and PvP matches the game keeps chat text from addons and skips their chat filters, so the tab received everything. It now pauses there and resumes when you leave; meanwhile ads stay in your normal tabs and the panel says that moving is paused.
+- Fixed community chat appearing in the ad tab once it was added to a chat window.
+- Custom keywords now move every message they appear in. Group calls, questions and buying posts used to be left behind even with a keyword in them.
+- With "include /say" switched off, bubbles of yells that were moved are still hidden (previously all bubble hiding stopped).
+- Fixed numbers followed by 队 / 马 / 门 / 项 being read as a price (e.g. 水3队), and 1金水 not being recognized as a water ad.
+- Fixed lost characters when a tidied message contained a vertical bar.
+- Fixed bubbles drawn late by skin addons such as EllesmereUI occasionally staying visible.
+
 ## 1.7.0 — 2027-01-01
 
 ### 中文

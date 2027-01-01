@@ -14,7 +14,7 @@
 
 - GitHub 仓库 `Cance1ed/AllShut`：推送 `main`、版本标签 `vX.Y.Z` 和带 `AllShut-X.Y.Z.zip` 安装包的正式 Release。
 - CurseForge 项目 `AllShut`，项目 ID `1926440`（游戏 World of Warcraft，Flavor `Forever`，游戏版本 `1.60.1`）。
-- 新手盒子项目 `AllShut`，插件 ID `51635`（https://www.wclbox.com/games/1/PluginItem/51635 ，游戏「魔兽世界：无限」，内容类型插件，分类「聊天」ID 1001）。
+- 新手盒子项目 `AllShut`，插件 ID `51635`（https://www.wclbox.com/games/1/PluginItem/51635?version=9 ，游戏「魔兽世界：无限」，内容类型插件，分类「聊天」ID 1001）。
 
 三个平台使用相同的插件版本、游戏版本、插件内容和中英双语更新日志。发版后逐个平台核对版本记录；如果新手盒子已从 CurseForge 同步本版，核对文件并补齐双语版本日志，避免重复上传。
 

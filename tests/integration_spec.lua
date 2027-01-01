@@ -513,7 +513,7 @@ do
     W.Advance(0)
     check(#W.bubbles == 1 and W.bubbles[1].outer._hideCount >= 1
         and W.bubbles[1].outer:GetAlpha() == 0
-        and W.bubbles[1].child:GetAlpha() == 0
+        and not W.bubbles[1].child:IsShown()
         and W.bubbles[1].overlay._hideCount >= 1,
         "卖水拉 yell bubble is hidden and alpha-blanked")
     eq(#W.LinesOf(1), gN, "卖水拉 yell hidden from 综合")
@@ -595,191 +595,146 @@ do
         "duplicate link bubble hidden even when bubble text has no hyperlink markup")
     W.bubbleDisplayText = nil
 
-    -- Periodic fallback sweep: a classified ad bubble that missed event-time
-    -- hiding (e.g. existed across /reload or was redrawn late) is removed;
-    -- an ordinary bubble stays.
+    -- The engine may build a brand-new bubble a while after the chat event.
+    local adText = "出售大水，开门都是1G 桥头"
+    local normalText = "感谢你的BUFF了，好人诸事顺遂 一生平安。"
     W.bubbles = {}
-    local strayAd = W.AddBubble("出售大水，开门都是1G 桥头")
-    local strayBuff = W.AddBubble("大哥们给个状态谢谢了大哥们给个状态谢谢了大哥们给个状态谢谢了")
-    local strayNormal = W.AddBubble("感谢你的BUFF了，好人诸事顺遂 一生平安。")
-    local sweepFrame = _G.AllShutBubbleSweepFrame
-    check(sweepFrame ~= nil and sweepFrame:GetScript("OnUpdate") ~= nil, "bubble sweep frame exists")
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    check(strayAd.outer._hideCount >= 1 and strayAd.overlay._hideCount >= 1,
-        "periodic sweep hides lingering ad bubble and overlay")
-    check(strayBuff.outer._hideCount >= 1 and strayBuff.overlay._hideCount >= 1,
-        "periodic sweep hides lingering 给个状态 buff bubble and overlay")
-    check(strayNormal.outer._hideCount == 0 and strayNormal.overlay._hideCount == 0,
-        "periodic sweep leaves ordinary bubble alone")
+    W.Deliver("CHAT_MSG_YELL", adText, "迟到气泡", nil)
+    local late = table.remove(W.bubbles)
+    for _ = 1, 5 do W.Advance(0.1) end
+    check(late.outer:IsShown(), "sanity: the late bubble has not been seen yet")
+    W.bubbles[1] = late
+    W.Advance(0.2)
+    check(not late.outer:IsShown() and late.outer:GetAlpha() == 0 and not late.child:IsShown()
+        and not late.overlay:IsShown(), "bubble built half a second after the event is still hidden")
 
-    -- Fallback when GetAllChatBubbles(false) reports nothing (some builds may
-    -- treat the flag differently): retry with true and skip forbidden frames.
-    W.bubbles = {}
-    local fallbackAd = W.AddBubble("出售大水，开门都是1G 桥头")
-    local fallbackForbidden = W.AddBubble("求个状态 谢谢", true)
-    local realGetAll = C_ChatBubbles.GetAllChatBubbles
-    C_ChatBubbles.GetAllChatBubbles = function(includeForbidden)
-        if not includeForbidden then return {} end
-        return realGetAll(true)
-    end
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    C_ChatBubbles.GetAllChatBubbles = realGetAll
-    check(fallbackAd.outer._hideCount >= 1 and fallbackAd.overlay._hideCount >= 1,
-        "fallback GetAllChatBubbles(true) still hides ad bubble")
-    check(fallbackForbidden.outer._hideCount == 0, "fallback skips forbidden bubble")
-    local diag = AllShutDB.diagBubble
-    check(type(diag) == "table" and diag.okList == true and diag.countFalse == 0 and diag.countTrue == 2,
-        "bubble diagnostics record false/true list counts")
-
-    -- Strong suppression: outer + balloon child are hidden, alpha-blanked
-    -- (hiding outer alone was not enough in the live client), and a frame
-    -- re-shown by the engine for the same ad is suppressed again by the
-    -- OnShow hook within a frame.
-    W.bubbles = {}
-    local stubbornAd = W.AddBubble("出售大水，开门都是1G 桥头")
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    check(not stubbornAd.outer:IsShown() and stubbornAd.outer:GetAlpha() == 0
-        and not stubbornAd.child:IsShown() and stubbornAd.child:GetAlpha() == 0,
-        "ad bubble outer and balloon child hidden and alpha-blanked")
-    stubbornAd.overlay:Show()
-    stubbornAd.outer:Show()   -- engine re-shows the same ad bubble
+    -- The engine shows the same ad again: the OnShow hook catches it.
+    W.Advance(5)
+    late.overlay:Show()
+    late.outer:Show()
     W.Advance(0)
-    check(not stubbornAd.outer:IsShown() and stubbornAd.outer:GetAlpha() == 0
-        and not stubbornAd.child:IsShown() and stubbornAd.child:GetAlpha() == 0,
-        "engine re-show of the same ad bubble is suppressed again by the OnShow hook")
-    check(not stubbornAd.overlay:IsShown(),
-        "skin overlay redrawn on the re-shown bubble is hidden again")
+    check(not late.outer:IsShown() and not late.child:IsShown() and not late.overlay:IsShown(),
+        "ad bubble shown again by the engine is hidden again")
 
-    -- Pooled frame recycled for an ordinary line: text changes and engine
-    -- Show() fires; the next-frame check restores visibility so innocent
-    -- later bubbles that reuse the same frame are not left invisible.
-    stubbornAd.font._text = "感谢你的BUFF了，好人诸事顺遂 一生平安。"
-    stubbornAd.outer:Show()
+    -- Pooled frame recycled for an ordinary line must become visible again.
+    W.Advance(5)
+    late.font._text = normalText
+    late.outer:Show()
     W.Advance(0)
-    check(stubbornAd.outer:IsShown() and stubbornAd.outer:GetAlpha() == 1
-        and stubbornAd.child:IsShown() and stubbornAd.child:GetAlpha() == 1,
+    check(late.outer:IsShown() and late.outer:GetAlpha() == 1 and late.child:IsShown(),
         "recycled frame showing a normal line gets its visibility restored")
 
-    -- Switching the bubble switch off restores alpha on frames still tracked
-    -- as hidden without ever calling Show() on the suppressed ad bubble.
+    -- Ad bubbles that are already up when the player arrives (login, /reload).
     W.bubbles = {}
-    local trackedAd = W.AddBubble("出售大水，开门都是1G 桥头")
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    check(trackedAd.outer:GetAlpha() == 0 and trackedAd.child:GetAlpha() == 0,
-        "tracked ad bubble is alpha-blanked")
-    AllShutDB.hideBubbles = false
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    check(trackedAd.outer:GetAlpha() == 1 and trackedAd.child:GetAlpha() == 1,
-        "turning hideBubbles off restores alpha on tracked frames")
-    check(trackedAd.outer._showCount == 0,
-        "restoring on switch-off does not resurrect the hidden bubble")
-    AllShutDB.hideBubbles = true
-
-    -- Performance: fallback sweep is throttled to 0.5s, and unchanged bubbles
-    -- reuse cached classification + frame info + overlay list instead of
-    -- re-running Classify and rescanning UIParent on every pass.
-    W.bubbles = {}
-    local realClassify = AllShutCore.Classify
-    local classifyCalls = 0
-    AllShutCore.Classify = function(...)
-        classifyCalls = classifyCalls + 1
-        return realClassify(...)
-    end
-    local perfAd = W.AddBubble("出售大水，开门都是1G 桥头")
-    local sweepBefore = AllShutDB.diagSweep or 0
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.2)
-    eq(AllShutDB.diagSweep or 0, sweepBefore, "sweep does not run before its 0.5s interval")
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    check((AllShutDB.diagSweep or 0) == sweepBefore + 1, "sweep runs once its interval elapses")
-    check(classifyCalls >= 1 and not perfAd.outer:IsShown(), "ad bubble classified and hidden on sweep")
-    local callsAfterFirst = classifyCalls
-
+    local strayAd = W.AddBubble(adText)
+    local strayBuff = W.AddBubble("大哥们给个状态谢谢了大哥们给个状态谢谢了大哥们给个状态谢谢了")
+    local strayNormal = W.AddBubble(normalText)
+    local strayForbidden = W.AddBubble("求个状态 谢谢", true)
+    W.FireEvent("PLAYER_ENTERING_WORLD")
+    W.Advance(0)
+    check(not strayAd.outer:IsShown() and not strayAd.overlay:IsShown(),
+        "ad bubble that was already up is hidden")
+    check(not strayBuff.outer:IsShown() and not strayBuff.overlay:IsShown(),
+        "给个状态 bubble that was already up is hidden")
+    check(strayNormal.outer._hideCount == 0 and strayNormal.overlay._hideCount == 0,
+        "ordinary bubble that was already up is left alone")
+    check(strayForbidden.outer._hideCount == 0, "forbidden bubble is skipped")
     W.FlushTimers()
-    local realGetChildren = UIParent.GetChildren
-    local childScans = 0
-    UIParent.GetChildren = function(self)
-        childScans = childScans + 1
-        return realGetChildren(self)
-    end
-    W.Advance(3.0)
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    check(classifyCalls == callsAfterFirst,
-        "unchanged bubble text is not re-classified on later sweeps")
-    check(childScans == 0,
-        "steady-state sweep does not rescan UIParent for skin overlays")
-    UIParent.GetChildren = realGetChildren
 
-    -- Changing a category switch must invalidate cached classifications.
-    AllShutDB.water = false
-    W.Advance(0.6)
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    check(classifyCalls > callsAfterFirst,
-        "classification cache invalidates when category switches change")
-    AllShutDB.water = true
-    W.Advance(0.6)
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    check(not perfAd.outer:IsShown() and perfAd.outer:GetAlpha() == 0,
-        "ad bubble stays suppressed after option changes")
-    AllShutCore.Classify = realClassify
+    -- A skin's frame that existed before its bubble was first listed.
+    local early = W.AddBubble(adText)
+    W.bubbles = {}
+    W.AddBubble(adText)
+    W.FireEvent("ZONE_CHANGED_NEW_AREA")
+    W.Advance(0)
+    check(early.outer:IsShown(), "sanity: an unlisted bubble is not touched")
+    W.bubbles[2] = early
+    W.Advance(0)
+    check(not early.outer:IsShown() and not early.overlay:IsShown(),
+        "skin overlay found for a bubble that is listed later")
+
+    -- Nothing runs while there is nothing to hide, and a bubble that has not
+    -- changed is not judged twice.
+    local realClassify, realGetChildren = AllShutCore.Classify, UIParent.GetChildren
+    local listed, judged, walked = 0, 0, 0
+    C_ChatBubbles.GetAllChatBubbles = function(...) listed = listed + 1; return realGetAll(...) end
+    AllShutCore.Classify = function(...) judged = judged + 1; return realClassify(...) end
+    UIParent.GetChildren = function(...) walked = walked + 1; return realGetChildren(...) end
+    W.Advance(5)
+    listed, judged, walked = 0, 0, 0
+    for _ = 1, 50 do W.Advance(0.2) end
+    eq(listed + judged + walked, 0, "nothing is scanned while nothing is being hidden")
+    W.Deliver("CHAT_MSG_CHANNEL", adText, "频道广告商", "喊")
+    for _ = 1, 10 do W.Advance(0.2) end
+    eq(judged, 1, "a line is analysed once, not once per chat window")
+    eq(listed, 0, "channel ads have no bubble and do not start a scan")
+    W.Deliver("CHAT_MSG_YELL", adText, "喊话广告商", nil)
+    for _ = 1, 50 do W.Advance(0.2) end
+    eq(judged, 3, "one analysis for the line and one for its bubble")
+    eq(walked, 1, "UIParent is walked once for the new bubble's skin")
+    check(listed >= 3 and listed <= 8, "a hidden line causes a handful of checks", listed)
+    C_ChatBubbles.GetAllChatBubbles = realGetAll
+    AllShutCore.Classify, UIParent.GetChildren = realClassify, realGetChildren
+
+    -- With /say recognition off, only bubbles of hidden /yell lines go.
+    AllShutDB.includeSay = false
+    W.bubbles = {}
+    W.Deliver("CHAT_MSG_YELL", adText, "只喊不说", nil)
+    W.Advance(0)
+    check(not W.bubbles[1].outer:IsShown(), "yell ad bubble is hidden while /say recognition is off")
+    W.Advance(30)
+    W.bubbles = {}
+    W.Deliver("CHAT_MSG_SAY", adText, "只说不喊", nil)
+    W.Deliver("CHAT_MSG_YELL", "卖水拉，快来买啊，开门1金。", "只喊不说二号", nil)
+    W.Advance(0)
+    check(W.bubbles[1].outer:IsShown() and W.bubbles[1].outer._hideCount == 0,
+        "/say ad that stays in chat keeps its bubble")
+    check(not W.bubbles[2].outer:IsShown(), "yell ad next to it is still hidden")
+    AllShutDB.includeSay = true
 
     -- Only-in-main-city bubble suppression (default on).
     check(AllShutDB.cityOnlyBubbles == true, "cityOnlyBubbles defaults to true")
-    W.FlushTimers()
+    local function EnterZone(name)
+        W.zone = name
+        W.FireEvent("ZONE_CHANGED_NEW_AREA")
+        W.Advance(0)
+    end
+    W.Advance(30)
+    EnterZone("艾尔文森林")
     W.bubbles = {}
-    W.zone = "艾尔文森林"
-    local wildText = "出售大水，开门都是1G 桥头"
-    adN = adN + 1
-    W.Deliver("CHAT_MSG_YELL", wildText, "野外广告商", nil)
-    W.Advance(2)
-    eq(#AdLines(), adN, "wilderness ad still moves to the ad tab")
-    check(#W.bubbles == 1 and W.bubbles[1].outer:IsShown()
-        and W.bubbles[1].outer._hideCount == 0 and W.bubbles[1].outer:GetAlpha() == 1
-        and W.bubbles[1].overlay:IsShown(),
-        "outside main city the ad bubble is left completely alone")
+    local adsBefore = #AdLines()
+    W.Deliver("CHAT_MSG_YELL", adText, "野外广告商", nil)
+    local wild = W.bubbles[1]
+    for _ = 1, 10 do W.Advance(0.2) end
+    eq(#AdLines(), adsBefore + 1, "wilderness ad still moves to the ad tab")
+    check(wild.outer:IsShown() and wild.outer._hideCount == 0 and wild.outer:GetAlpha() == 1
+        and wild.overlay:IsShown(), "outside main city the ad bubble is left completely alone")
 
-    -- Entering a main city suppresses the existing bubble; leaving restores
-    -- the pooled frame's alpha without resurrecting the hidden bubble.
-    W.zone = "铁炉堡"
-    W.Advance(0.6)
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    check(W.bubbles[1].outer._hideCount >= 1 and W.bubbles[1].outer:GetAlpha() == 0,
-        "entering a main city suppresses the existing ad bubble")
-    W.zone = "荆棘谷"
-    W.Advance(0.6)
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    check(W.bubbles[1].outer:GetAlpha() == 1 and W.bubbles[1].child:GetAlpha() == 1
-        and W.bubbles[1].child:IsShown(),
-        "leaving the main city restores alpha and child visibility on tracked frames")
-
-    -- Turning the option off suppresses bubbles everywhere again.
-    AllShutDB.cityOnlyBubbles = false
-    W.Advance(0.6)
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    check(W.bubbles[1].outer._hideCount >= 1 and W.bubbles[1].outer:GetAlpha() == 0,
-        "cityOnlyBubbles=false suppresses bubbles outside cities")
-
-    -- English client zone names count as main cities too.
-    AllShutDB.cityOnlyBubbles = true
-    W.zone = "Ironforge"
-    W.Advance(0.6)
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    check(W.bubbles[1].outer:GetAlpha() == 0,
-        "English main-city zone name also counts as a city")
-    W.zone = "荆棘谷"
-    W.Advance(0.6)
-    sweepFrame:GetScript("OnUpdate")(sweepFrame, 0.5)
-    check(W.bubbles[1].outer:GetAlpha() == 1, "restored again outside the city")
-
-    -- Once a frame suppressed in the city is restored, recycling it for an
-    -- ordinary wilderness line must show that line (the balloon child must
-    -- not remain hidden from the earlier suppression).
-    W.bubbles[1].font._text = "野外普通聊天"
-    W.bubbles[1].outer:Show()
+    EnterZone("铁炉堡")
+    check(not wild.outer:IsShown() and wild.outer:GetAlpha() == 0,
+        "entering a main city hides the ad bubble that is up")
+    EnterZone("荆棘谷")
+    check(wild.outer:GetAlpha() == 1 and wild.child:IsShown(),
+        "leaving the main city gives the frame back to the engine")
+    check(wild.outer._showCount == 0, "giving a frame back does not bring the old bubble back")
+    wild.font._text = "野外普通聊天"
+    wild.outer:Show()
     W.Advance(0)
-    check(W.bubbles[1].outer:IsShown() and W.bubbles[1].child:IsShown()
-        and W.bubbles[1].outer:GetAlpha() == 1 and W.bubbles[1].child:GetAlpha() == 1,
-        "pooled frame recycled after leaving the city shows normal bubbles")
-    W.zone = "铁炉堡"
+    check(wild.outer:IsShown() and wild.child:IsShown() and wild.outer:GetAlpha() == 1,
+        "frame recycled after leaving the city shows normal bubbles")
+
+    wild.font._text = adText
+    AllShutDB.cityOnlyBubbles = false
+    EnterZone("荒芜之地")
+    check(not wild.outer:IsShown() and wild.outer:GetAlpha() == 0,
+        "cityOnlyBubbles=false hides bubbles outside cities too")
+    AllShutDB.cityOnlyBubbles = true
+    EnterZone("荆棘谷")
+    check(wild.outer:GetAlpha() == 1, "restored again outside the city")
+    EnterZone("Ironforge")
+    check(wild.outer:GetAlpha() == 0, "English main-city zone name also counts as a city")
+    EnterZone("铁炉堡")
+    W.FlushTimers()
 end
 
 print("-- normalization count + TTL expiry")
@@ -805,70 +760,88 @@ end
 print("-- options panel and live toggles")
 do
     W.ClearLines()
+    local ON, OFF, PROBLEM = "common-icon-checkmark", "common-icon-yellowx", "services-icon-warning"
+    local PAGES = {
+        detect = { "enchant", "water", "lock", "buffRequest", "includeSay" },
+        clean = { "dedupe", "simplify", "normalDedupe", "normalClean" },
+        bubbles = { "hideBubbles", "cityOnlyBubbles" },
+        tab = {},
+    }
+
+    eq(_G.AllShutOptionsFrame, nil, "the panel is not built before it is opened")
     RunSlash("")
     local f = _G.AllShutOptionsFrame
-    check(f ~= nil, "options frame created")
-    check(f:IsShown(), "options frame shown by /allshut")
-    check(f.checks and f.checks.enabled and f.checks.enchant and f.checks.water
-        and f.checks.lock and f.checks.buffRequest and f.checks.say
-        and f.checks.hideBubbles and f.checks.cityOnlyBubbles and f.checks.dedupe
-        and f.checks.simplify and f.checks.normalClean and f.checks.normalDedupe,
-        "all twelve checkboxes exist")
-    check(f.checks.enabled:GetChecked() == true, "enabled checkbox reflects DB")
-    check(f.checks.lock:GetChecked() == true, "lock checkbox reflects DB")
-    check(f.checks.buffRequest:GetChecked() == true, "buffRequest checkbox reflects DB")
-    check(f.checks.say:GetChecked() == true, "say checkbox reflects DB")
-    check(f.checks.hideBubbles:GetChecked() == true, "hideBubbles checkbox reflects DB")
-    check(f.checks.cityOnlyBubbles:GetChecked() == true, "cityOnlyBubbles checkbox reflects DB")
-    check(f.checks.normalClean:GetChecked() == true, "normalClean checkbox reflects DB")
-    check(f.checks.normalDedupe:GetChecked() == true, "normalDedupe checkbox reflects DB")
+    check(f ~= nil and f:IsShown(), "/allshut opens the panel")
+    eq(f._template, "DefaultPanelTemplate", "the panel uses the game's own opaque frame")
+    check(#UISpecialFrames == 1 and UISpecialFrames[1] == "AllShutOptionsFrame", "Escape closes the panel")
+    eq(f:GetScript("OnUpdate"), nil, "the open panel does not poll every frame")
 
-    -- Settings are organized into category tabs/pages.
-    check(f.tabs and f.tabs.general and f.tabs.detect and f.tabs.clean and f.tabs.bubbles,
-        "four category tabs exist")
-    check(f.pages and f.pages.general and f.pages.detect and f.pages.clean and f.pages.bubbles,
-        "four category pages exist")
-    check(f.pages.general:IsShown() and not f.pages.detect:IsShown()
-        and not f.pages.clean:IsShown() and not f.pages.bubbles:IsShown(),
-        "general page is shown first")
-    check(f.keywordBox:GetParent() == f.pages.general and f.tabNameBox:GetParent() == f.pages.general
-        and f.checks.enabled:GetParent() == f.pages.general,
-        "general page groups master switch, tab name and keywords")
-    check(f.checks.enchant:GetParent() == f.pages.detect and f.checks.water:GetParent() == f.pages.detect
-        and f.checks.lock:GetParent() == f.pages.detect and f.checks.buffRequest:GetParent() == f.pages.detect
-        and f.checks.say:GetParent() == f.pages.detect,
-        "detect page groups the five recognition toggles")
-    check(f.dedupeBox:GetParent() == f.pages.clean and f.checks.dedupe:GetParent() == f.pages.clean
-        and f.checks.simplify:GetParent() == f.pages.clean and f.checks.normalClean:GetParent() == f.pages.clean
-        and f.checks.normalDedupe:GetParent() == f.pages.clean,
-        "clean page groups dedupe/simplify toggles")
-    check(f.checks.hideBubbles:GetParent() == f.pages.bubbles
-        and f.checks.cityOnlyBubbles:GetParent() == f.pages.bubbles
-        and f.bubbleZoneStatus and f.bubbleZoneStatus:GetParent() == f.pages.bubbles,
-        "bubbles page groups bubble toggles and zone status")
-    check(f.bubbleZoneStatus:GetText():find("当前在主城", 1, true) ~= nil,
-        "bubble page shows current main-city status")
-    f.tabs.bubbles:GetScript("OnClick")(f.tabs.bubbles)
-    check(f.pages.bubbles:IsShown() and not f.pages.general:IsShown(),
-        "clicking 气泡拦截 tab shows bubbles page")
-    f.tabs.detect:GetScript("OnClick")(f.tabs.detect)
-    check(f.pages.detect:IsShown() and not f.pages.bubbles:IsShown(),
-        "clicking 识别范围 tab shows detect page")
-    f.tabs.clean:GetScript("OnClick")(f.tabs.clean)
-    check(f.pages.clean:IsShown() and not f.pages.detect:IsShown(),
-        "clicking 去重与精简 tab shows clean page")
-    f.tabs.general:GetScript("OnClick")(f.tabs.general)
-    check(f.pages.general:IsShown() and not f.pages.clean:IsShown(),
-        "clicking 常规 tab shows general page")
-    eq(f.dedupeBox:GetText(), "10", "dedupe minutes field shows 10")
-    check(f.tabNameBox ~= nil, "tab name edit box exists")
-    eq(f.tabNameBox:GetText(), "附魔大水", "tab name field shows default name")
-    check(f.windowStatus and f.windowStatus:GetText():find("已就绪", 1, true) ~= nil, "window status shows ready")
-    check(f.windowStatus:GetText():find("「附魔大水」", 1, true) ~= nil, "window status shows the configured tab name")
-    check(#UISpecialFrames == 1 and UISpecialFrames[1] == "AllShutOptionsFrame", "registered in UISpecialFrames for Escape close")
+    local function StatusIs(status, icon, text, label)
+        check(status.icon._atlas == icon and status:GetText():find(text, 1, true) ~= nil, label,
+            tostring(status.icon._atlas) .. " " .. status:GetText())
+    end
+    local function NoteIs(note, colour, text, label)
+        local c = note._color
+        local is = c[1] == 1 and "red" or c[2] > c[1] and "green" or "grey"
+        check(is == colour and note:GetText():find(text, 1, true) ~= nil, label, is .. " " .. note:GetText())
+    end
+    local function Click(button) button:GetScript("OnClick")(button) end
+
+    -- The main switch is always visible; every other control is on its page.
+    eq(f.checks.enabled:GetParent(), f, "the main switch stays visible on every page")
+    local toggles = 1
+    for page, keys in pairs(PAGES) do
+        for i = 1, #keys do
+            toggles = toggles + 1
+            local toggle = f.checks[keys[i]]
+            check(toggle:GetParent() == f.pages[page], keys[i] .. " is on the " .. page .. " page")
+            eq(toggle:GetChecked(), AllShutDB[keys[i]], keys[i] .. " shows the saved setting")
+        end
+    end
+    eq(Count(f.checks), toggles, "every toggle is accounted for")
+    check(f.keywordBox:GetParent() == f.pages.detect and f.dedupeSlider:GetParent() == f.pages.clean
+        and f.tabNameBox:GetParent() == f.pages.tab, "keywords, repeat time and tab name are on their pages")
+
+    local function ShownPages()
+        local shown = {}
+        for name, page in pairs(f.pages) do if page:IsShown() then shown[#shown + 1] = name end end
+        return table.concat(shown, ",")
+    end
+    eq(Count(f.pages), 4, "there are four pages")
+    eq(ShownPages(), "detect", "the recognition page comes first")
+    for _, key in ipairs({ "clean", "bubbles", "tab", "detect" }) do
+        Click(f.nav[key])
+        eq(ShownPages(), key, "its button shows only the " .. key .. " page")
+    end
+
+    StatusIs(f.status, ON, "「附魔大水」", "the status line names the tab ads go to")
+    StatusIs(f.tabStatus, ON, "「附魔大水」已就绪", "the tab page reports the tab as ready")
+    StatusIs(f.bubbleStatus, ON, "铁炉堡是主城", "the bubble page reports the main city")
+    eq(f.dedupeSlider:GetLabel(), "10 分钟", "the slider shows the saved time")
+    eq(f.tabNameBox:GetText(), "附魔大水", "the name box shows the tab name")
+
+    -- State changes reach the open panel without touching text being typed.
+    f.keywordBox:SetFocus()
+    f.keywordBox:SetText("还没打完")
+    W.zone = "西部荒野"
+    W.FireEvent("ZONE_CHANGED_NEW_AREA")
+    StatusIs(f.bubbleStatus, OFF, "西部荒野不是主城", "the bubble page follows the zone")
+    eq(f.keywordBox:GetText(), "还没打完", "a status update leaves the text being typed alone")
+    f.keywordBox:GetScript("OnEscapePressed")(f.keywordBox)
+    check(f.keywordBox:GetText() == "" and AllShutDB.extraKeywords == "" and not f.keywordBox:HasFocus(),
+        "Escape drops the unsaved keywords")
+    W.zone = "铁炉堡"
+    W.FireEvent("ZONE_CHANGED_NEW_AREA")
+
+    local moved, deduped = tonumber(f.moved:GetText()), tonumber(f.deduped:GetText())
+    W.Deliver("CHAT_MSG_YELL", "只附魔65法伤，价格美丽，要的m", "计数附魔师", nil)
+    W.Deliver("CHAT_MSG_YELL", "只附魔65法伤，价格美丽，要的m", "计数附魔师", nil)
+    check(tonumber(f.moved:GetText()) == moved + 1 and tonumber(f.deduped:GetText()) == deduped + 1,
+        "the counters follow the chat while the panel is open")
+    W.ClearLines()
 
     -- Turn off /say recognition.
-    ClickCheck("say")
+    ClickCheck("includeSay")
     check(AllShutDB.includeSay == false, "say checkbox writes includeSay=false")
     W.Deliver("CHAT_MSG_SAY", "只附魔65法伤，价格美丽，要的m", "说频道附魔师", nil)
     eq(#AdLines(), 0, "with say off, /say ads are not moved to ad tab")
@@ -890,73 +863,60 @@ do
     ClickCheck("enchant")
 
     -- Custom keywords.
-    f.keywordBox:SetText("裁缝, 炼金")
-    local enter = f.keywordBox:GetScript("OnEnterPressed")
-    check(enter ~= nil, "keyword box has OnEnterPressed")
-    enter(f.keywordBox)
-    check(AllShutDB.extraKeywords == "裁缝, 炼金", "keyword text saved")
+    check(f.keywordNote:GetText():find("例如", 1, true) ~= nil, "without keywords an example is shown")
+    f.keywordBox:SetFocus()
+    f.keywordBox:SetText(" 裁缝, 炼金，裁缝 ")
+    f.keywordBox:GetScript("OnEnterPressed")(f.keywordBox)
+    eq(AllShutDB.extraKeywords, "裁缝, 炼金，裁缝", "Enter saves the keywords")
+    eq(f.keywordNote:GetText(), "正在识别 2 个词：裁缝、炼金", "the words in use are listed below the box")
     W.Deliver("CHAT_MSG_CHANNEL", "裁缝代工 月布包 1G 要的M", "裁缝师", "交易")
     eq(#AdLines(), 3, "custom keyword catches tailor ad")
     W.Deliver("CHAT_MSG_CHANNEL", "工程学代做 1G", "工程师", "交易")
     eq(#AdLines(), 3, "unrelated profession ad not caught")
     eq(#W.LinesOf(1), 4, "unrelated profession ad stays in 综合")
 
-    -- Dedupe minutes validation / change.
-    f.dedupeBox:SetText("1")
-    enter = f.dedupeBox:GetScript("OnEnterPressed")
-    enter(f.dedupeBox)
-    eq(AllShutDB.dedupeMinutes, 1, "dedupe minutes set to 1")
-    f.dedupeBox:SetText("999")
-    f.dedupeBox:GetScript("OnEditFocusLost")(f.dedupeBox)
-    eq(AllShutDB.dedupeMinutes, 60, "dedupe minutes clamped to 60")
-    f.dedupeBox:SetText("abc")
-    f.dedupeBox:GetScript("OnEditFocusLost")(f.dedupeBox)
-    eq(AllShutDB.dedupeMinutes, 60, "invalid dedupe minutes falls back to previous value")
-    f.dedupeBox:SetText("10")
-    f.dedupeBox:GetScript("OnEditFocusLost")(f.dedupeBox)
+    -- Repeat time.
+    f.dedupeSlider:SetValue(1)
+    eq(AllShutDB.dedupeMinutes, 1, "moving the slider saves the time")
+    eq(f.dedupeSlider:GetLabel(), "1 分钟", "and shows it")
+    f.dedupeSlider:SetValue(999)
+    eq(AllShutDB.dedupeMinutes, 60, "the slider ends at 60 minutes")
+    f.dedupeSlider:SetValue(10)
 
-    -- Custom tab name, saved from the options panel.
-    f.tabNameBox:SetText("   ")
-    f.tabNameBox:GetScript("OnEnterPressed")(f.tabNameBox)
-    eq(AllShutDB.tabName, "附魔大水", "empty tab name rejected")
-    eq(W.windows[5].name, "附魔大水", "empty tab name leaves window unchanged")
-    check(HasPrinted("标签名未修改"), "rejected tab name prints a reason")
-    eq(f.tabNameBox:GetText(), "附魔大水", "tab name box reverts to current name")
+    -- Custom tab name.
+    local function TypeName(text)
+        f.tabNameBox:SetFocus()
+        f.tabNameBox:SetText(text)
+        f.tabNameBox:GetScript("OnEnterPressed")(f.tabNameBox)
+    end
+    local function Rejected(text, reason, label)
+        local printed = #W.printed
+        TypeName(text)
+        check(AllShutDB.tabName == "附魔大水" and W.windows[5].name == "附魔大水", label .. " is rejected")
+        eq(f.tabNameBox:GetText(), text, label .. " stays in the box to be corrected")
+        NoteIs(f.tabNameNote, "red", reason, label .. " is explained below the box")
+        eq(#W.printed, printed, label .. " adds nothing to chat")
+    end
+    Rejected("   ", "不能为空", "an empty name")
+    Rejected("Party", "已经有名为「Party」", "the name of another tab")
+    Rejected("这是一个特别特别特别长的标签名字", "标签名太长", "an over-long name")
+    Rejected("|cffff0000坏", "| 符号", "a name with a colour code")
+    f.tabNameBox:SetFocus()
+    f.tabNameBox:GetScript("OnEscapePressed")(f.tabNameBox)
+    eq(f.tabNameBox:GetText(), "附魔大水", "Escape puts the name in use back")
+    NoteIs(f.tabNameNote, "grey", "最多 8 个汉字", "and removes the error")
 
-    f.tabNameBox:SetText("Party")
-    f.tabNameBox:GetScript("OnEnterPressed")(f.tabNameBox)
-    eq(AllShutDB.tabName, "附魔大水", "existing tab name collision rejected")
-    check(HasPrinted("已经有名为「Party」"), "duplicate tab name explains the collision")
-
-    f.tabNameBox:SetText("这是一个特别特别特别长的标签名字")
-    f.tabNameBox:GetScript("OnEnterPressed")(f.tabNameBox)
-    eq(AllShutDB.tabName, "附魔大水", "over-long tab name rejected")
-    check(HasPrinted("标签名太长"), "over-long tab name explains the limit")
-
-    f.tabNameBox:SetText("|cffff0000坏")
-    f.tabNameBox:GetScript("OnEnterPressed")(f.tabNameBox)
-    eq(AllShutDB.tabName, "附魔大水", "tab name with color code/pipe rejected")
-
-    f.tabNameBox:SetText("  广告  ")
-    f.tabNameBox:GetScript("OnEnterPressed")(f.tabNameBox)
+    TypeName("  广告  ")
     eq(AllShutDB.tabName, "广告", "custom tab name saved and trimmed")
     eq(W.windows[5].name, "广告", "existing chat window renamed in place")
     eq(W.windows[6], nil, "renaming does not create another chat window")
     eq(f.tabNameBox:GetText(), "广告", "tab name box shows accepted name")
-    check(f.windowStatus:GetText():find("「广告」", 1, true) ~= nil, "window status shows custom tab name")
-    check(HasPrinted("标签页已改名为「广告」"), "rename is announced")
+    NoteIs(f.tabNameNote, "green", "已改名为「广告」", "the rename is confirmed below the box")
+    StatusIs(f.status, ON, "「广告」", "the status line uses the new name")
     local linesBeforeRename = #AdLines()
     W.Deliver("CHAT_MSG_YELL", "只附魔65法伤，价格美丽，要的m", "改名后测试", nil)
     eq(#AdLines(), linesBeforeRename + 1, "ads still route after renaming the tab")
     eq(#W.LinesOf(1), 4, "ads still hidden from 综合 after rename")
-
-    -- Escape cancels an in-progress name edit.
-    f.tabNameBox:SetText("临时名字")
-    f.tabNameBox:SetFocus()
-    f.tabNameBox:GetScript("OnEscapePressed")(f.tabNameBox)
-    eq(AllShutDB.tabName, "广告", "Escape keeps the previous custom tab name")
-    eq(f.tabNameBox:GetText(), "广告", "Escape restores the tab name field")
-    eq(W.windows[5].name, "广告", "Escape leaves the tab name unchanged")
 
     -- Disable filtering entirely.
     ClickCheck("enabled")
@@ -970,11 +930,15 @@ do
     W.Deliver("CHAT_MSG_YELL", "只附魔65法伤，价格美丽，要的m", "停用后测试", nil)
     eq(#AdLines(), 4, "disabled addon no longer receives ads")
     eq(#W.LinesOf(1), 5, "disabled addon lets ads back into 综合")
-    check(f.windowStatus:GetText():find("已停用", 1, true) ~= nil, "panel status shows disabled")
+    StatusIs(f.status, OFF, "已停用", "the status line shows that the filter is off")
+    StatusIs(f.bubbleStatus, OFF, "没有开启", "the bubble page shows that nothing is hidden")
+    check(not f.rebuildButton:IsEnabled() and f.checks.enchant:IsEnabled(),
+        "only the rebuild button is locked; settings can still be prepared")
 
     -- Re-enable.
     ClickCheck("enabled")
     check(AllShutDB.enabled == true, "enabled checkbox writes true")
+    check(f.rebuildButton:IsEnabled(), "the rebuild button works again")
     eq(#(W.filters["CHAT_MSG_YELL"] or {}), 1, "YELL filter restored")
     eq(Count(win.groups), 2, "ad window groups restored")
     eq(Count(win.channels), 6, "ad window channels restored")
@@ -985,7 +949,7 @@ do
     -- Say still off after re-enable; turn it back on.
     W.Deliver("CHAT_MSG_SAY", "只附魔65法伤，价格美丽，要的m", "说频道二号", nil)
     eq(#AdLines(), 5, "/say still not moved while say checkbox is off")
-    ClickCheck("say")
+    ClickCheck("includeSay")
     W.Deliver("CHAT_MSG_SAY", "只附魔65法伤，价格美丽，要的m", "说频道二号", nil)
     eq(#AdLines(), 6, "/say ads move again after re-enabling say")
 
@@ -1001,11 +965,22 @@ do
     -- Dedupe off: duplicates are shown every time.
     ClickCheck("dedupe")
     check(AllShutDB.dedupe == false, "dedupe checkbox writes false")
+    eq(f.dedupeSlider._enabled, false, "the slider is locked while it has no effect")
     W.Deliver("CHAT_MSG_YELL", "只附魔65法伤，价格美丽，要的m", "不去重测试", nil)
     local afterFirst = #AdLines()
     W.Deliver("CHAT_MSG_YELL", "只附魔65法伤，价格美丽，要的m", "不去重测试", nil)
     eq(#AdLines(), afterFirst + 1, "dedupe=false shows repeated shouts again")
     ClickCheck("dedupe")
+    eq(f.dedupeSlider._enabled, true, "the slider is unlocked again")
+
+    -- The button forgets what has been shown, and says so next to it.
+    W.Deliver("CHAT_MSG_YELL", "只附魔65法伤，价格美丽，要的m", "清空测试", nil)
+    local beforeClear, printedBeforeClear = #AdLines(), #W.printed
+    Click(f.clearButton)
+    NoteIs(f.clearNote, "green", "已清空去重记录", "clearing is confirmed next to the button")
+    eq(#W.printed, printedBeforeClear, "clearing from the panel adds nothing to chat")
+    W.Deliver("CHAT_MSG_YELL", "只附魔65法伤，价格美丽，要的m", "清空测试", nil)
+    eq(#AdLines(), beforeClear + 1, "the same shout shows once more after clearing")
 
     -- Ordinary chat clean toggle.
     local repeatMsg = "黑上，来个有钥匙的朋友，任何职业都可以~~~~黑上，来个有钥匙的朋友，任何职业都可以~~~~"
@@ -1068,6 +1043,7 @@ do
     -- Bubble interception toggle.
     ClickCheck("hideBubbles")
     check(AllShutDB.hideBubbles == false, "hideBubbles checkbox writes false")
+    check(not f.checks.cityOnlyBubbles:IsEnabled(), "the main city option is locked while it has no effect")
     W.bubbles = {}
     local adBeforeBubble = #AdLines()
     W.Deliver("CHAT_MSG_SAY", "求点BUFF 谢谢 好人一生平安", "关闭气泡测试", nil)
@@ -1078,6 +1054,7 @@ do
         "hideBubbles=false leaves the say bubble and overlay visible")
     ClickCheck("hideBubbles")
     check(AllShutDB.hideBubbles == true, "hideBubbles checkbox writes true")
+    check(f.checks.cityOnlyBubbles:IsEnabled(), "the main city option is unlocked again")
     W.bubbles = {}
     W.Deliver("CHAT_MSG_SAY", "求点BUFF 谢谢 好人一生平安", "开启气泡测试", nil)
     W.Advance(0)
@@ -1085,19 +1062,67 @@ do
         and W.bubbles[1].overlay._hideCount >= 1,
         "hideBubbles=true hides the say bubble and overlay")
 
+    -- Switching a category off counts for bubbles at once, even for words that
+    -- were hidden a moment ago.
+    W.bubbles = {}
+    W.Deliver("CHAT_MSG_YELL", "FM 十字军 16G 要的M", "气泡附魔师", nil)
+    W.Advance(0)
+    check(not W.bubbles[1].outer:IsShown(), "the bubble of an enchanting ad is hidden")
+    ClickCheck("enchant")
+    local gBeforeSwitch = #W.LinesOf(1)
+    W.Deliver("CHAT_MSG_YELL", "FM 十字军 16G 要的M", "另一个附魔师", nil)
+    W.Advance(0.2)
+    eq(#W.LinesOf(1), gBeforeSwitch + 1, "the same words show in 综合 once 附魔 is off")
+    check(W.bubbles[2].outer:IsShown() and W.bubbles[2].child:IsShown(), "and keep their bubble")
+    ClickCheck("enchant")
+
     -- Main-city-only bubble option toggle updates DB and zone status text.
     ClickCheck("cityOnlyBubbles")
     check(AllShutDB.cityOnlyBubbles == false, "cityOnlyBubbles checkbox writes false")
-    check(f.bubbleZoneStatus:GetText():find("仅主城屏蔽已关闭", 1, true) ~= nil,
-        "bubble status reflects cityOnlyBubbles=false")
+    StatusIs(f.bubbleStatus, ON, "所有区域", "bubble status reflects cityOnlyBubbles=false")
     ClickCheck("cityOnlyBubbles")
     check(AllShutDB.cityOnlyBubbles == true, "cityOnlyBubbles checkbox writes true")
-    check(f.bubbleZoneStatus:GetText():find("当前在主城", 1, true) ~= nil,
-        "bubble status reflects cityOnlyBubbles=true in city")
+    StatusIs(f.bubbleStatus, ON, "铁炉堡是主城", "bubble status reflects cityOnlyBubbles=true in city")
 
-    -- Escape/close hides the panel.
+    -- Slash commands show up in an open panel.
+    RunSlash("off")
+    check(not f.checks.enabled:GetChecked(), "/allshut off unticks the main switch")
+    StatusIs(f.status, OFF, "已停用", "/allshut off updates the status line")
+    RunSlash("on")
+    check(f.checks.enabled:GetChecked(), "/allshut on ticks it again")
+
+    -- Closing the panel saves what was typed and gives the keyboard back.
+    f.keywordBox:SetFocus()
+    f.keywordBox:SetText("珠宝")
     f:Hide()
-    check(not f:IsShown(), "options panel hides")
+    check(not f:IsShown() and not f.keywordBox:HasFocus(), "closing the panel releases the keyboard")
+    eq(AllShutDB.extraKeywords, "珠宝", "and saves the text")
+    RunSlash("")
+    eq(f.keywordNote:GetText(), "正在识别 1 个词：珠宝", "the panel opens again with the saved words")
+    NoteIs(f.clearNote, "grey", "清空后", "old results are gone when the panel opens again")
+    f.keywordBox:SetFocus()
+    f.keywordBox:SetText("")
+    f.keywordBox:GetScript("OnEnterPressed")(f.keywordBox)
+
+    -- The player closed the tab: say so, and bring it back from the panel.
+    TypeName("附魔大水")
+    W.windows[5].active = false
+    W.FireEvent("UPDATE_CHAT_WINDOWS")
+    W.FlushTimers()
+    StatusIs(f.status, PROBLEM, "「独立标签」页重建", "a missing tab is reported on top")
+    StatusIs(f.tabStatus, PROBLEM, "找不到「附魔大水」", "and on the tab page")
+    local open = _G.FCF_OpenNewWindow
+    _G.FCF_OpenNewWindow = function() end
+    Click(f.rebuildButton)
+    NoteIs(f.rebuildNote, "red", "聊天窗口已满", "a failed rebuild says what to do")
+    _G.FCF_OpenNewWindow = open
+    Click(f.rebuildButton)
+    W.FlushTimers()
+    NoteIs(f.rebuildNote, "green", "「附魔大水」已就绪", "the button brings the tab back")
+    StatusIs(f.status, ON, "「附魔大水」", "and the status line is fine again")
+    check(W.windows[5].active and W.windows[5].name == "附魔大水" and W.windows[6] == nil,
+        "exactly one tab was created")
+    f:Hide()
 end
 
 print("-- slash commands")
@@ -1127,7 +1152,7 @@ do
     RunSlash("check 感谢你的BUFF")
     check(HasPrinted("判定：不是广告"), "/allshut check rejects normal chat")
     RunSlash("clear")
-    check(HasPrinted("已清空重复判定记录"), "/allshut clear works")
+    check(HasPrinted("已清空去重记录"), "/allshut clear works")
     -- After clearing, the same ad should show again.
     W.Deliver("CHAT_MSG_YELL", "只附魔65法伤，价格美丽，要的m", "风 嗷嗷", nil)
     eq(#AdLines(), 1, "after /allshut clear the same ad shows again")
@@ -1140,8 +1165,8 @@ do
     RunSlash("unknown-command")
     check(HasPrinted("未知命令"), "unknown slash command shows help")
     RunSlash("bubbles")
-    check(HasPrinted("气泡扫描"), "/allshut bubbles prints sweep summary")
-    check(HasPrinted("每 0.5 秒一次"), "/allshut bubbles explains scan cadence")
+    check(HasPrinted("气泡拦截：生效中"), "/allshut bubbles reports whether bubbles are being hidden")
+    check(HasPrinted("个气泡框"), "/allshut bubbles reports the known bubble frames")
 end
 
 print("-- duplicate window creation does not happen")
@@ -1195,6 +1220,124 @@ do
     eq(LastAd() and LastAd().sender, "同步测试师", "synced ad recorded once")
     W.Deliver("CHAT_MSG_CHANNEL", ad, "同步测试师", "喊")
     eq(#AdLines(), 1, "and it deduplicates normally afterwards")
+end
+
+print("-- only ads reach the tab: community chat, and chat that add-ons may not read")
+do
+    local f = _G.AllShutOptionsFrame
+    local RESTRICTION, STATE = Enum.AddOnRestrictionType, Enum.AddOnRestrictionState
+    local COMMUNITY = "Community:123:1"
+    local ad = "只附魔65法伤，价格美丽，要的M"
+
+    -- Ordinary lines on every path that leads to the tab, starting with the two
+    -- that a player found there. Returns how many 综合 should show.
+    local function Chatter()
+        W.ClearLines()
+        W.Deliver("CHAT_MSG_CHANNEL", "有免费开箱子的吗", "路人 甲", "喊")
+        W.Deliver("CHAT_MSG_CHANNEL", "|cffffff00|Hquest:80411:60|h[重铸秩序]|h|r", "路人 乙", "喊")
+        W.Deliver("CHAT_MSG_COMMUNITIES_CHANNEL", "今晚八点集合", "群组成员", COMMUNITY)
+        W.Deliver("CHAT_MSG_SAY", "跟上", "队友", nil)
+        W.Deliver("CHAT_MSG_YELL", "拉怪了", "队友", nil)
+        W.Deliver("CHAT_MSG_EMOTE", "跳起舞来。", "队友", nil)
+        return 6
+    end
+    local function OnlyAdsMove(label)
+        W.Advance(61)   -- past the 60 seconds in which a repeated line is dropped
+        local lines = Chatter()
+        eq(#AdLines(), 0, label .. ": ordinary lines stay out of the tab")
+        eq(#W.LinesOf(1), lines, label .. ": and stay in 综合")
+        W.ClearLines()
+        W.Deliver("CHAT_MSG_CHANNEL", ad, label, "喊")
+        check(#AdLines() == 1 and #W.LinesOf(1) == 0, label .. ": an ad moves to the tab")
+    end
+    local function TabIsSilent(label)
+        local lines = Chatter()
+        eq(#AdLines(), 0, label .. ": nothing enters the tab")
+        eq(#W.LinesOf(1), lines, label .. ": 综合 shows every line")
+        W.ClearLines()
+        W.Deliver("CHAT_MSG_CHANNEL", ad, label, "喊")
+        W.Deliver("CHAT_MSG_YELL", ad, label, nil)
+        check(#AdLines() == 0 and #W.LinesOf(1) == 2, label .. ": ads stay in 综合 instead of getting lost")
+    end
+    local function Events(id)
+        local names = {}
+        for event in pairs(W.windows[id].frame.registered) do names[#names + 1] = event end
+        table.sort(names)
+        return table.concat(names, " ")
+    end
+
+    -- A community whose chat was added to 综合; the tab subscribes to it as well.
+    W.joinedChannels[#W.joinedChannels + 1] = { id = 7, name = COMMUNITY, zone = 0 }
+    W.windows[1].channels[COMMUNITY] = 0
+    W.FireEvent("CHAT_MSG_CHANNEL_NOTICE", "YOU_CHANGED")
+    W.FlushTimers()
+    OnlyAdsMove("open world")
+
+    -- Walking into an instance: filters are skipped from now on.
+    local tabEvents, otherEvents = Events(5), Events(1) .. Events(4)
+    RunSlash("")
+    W.LockChat(true)
+    TabIsSilent("instance")
+    eq(Events(1) .. Events(4), otherEvents, "the other windows are left alone")
+    check(f.status.icon._atlas == "common-icon-yellowx" and f.status:GetText():find("已暂停", 1, true) ~= nil,
+        "the open panel says that moving ads is paused", f.status:GetText())
+    check(f.tabStatus:GetText():find("离开后自动恢复", 1, true) ~= nil, "and when it goes on", f.tabStatus:GetText())
+    RunSlash("status")
+    check(HasPrinted("已暂停搬移"), "/allshut status says so too")
+
+    W.FireEvent("UPDATE_CHAT_WINDOWS")
+    TabIsSilent("windows set up again")
+    W.FlushTimers()
+    TabIsSilent("and checked by the add-on")
+
+    W.LockChat(false)
+    eq(Events(5), tabEvents, "outside, the tab listens to exactly what it did before")
+    check(f.status:GetText():find("运行中", 1, true) ~= nil, "the panel shows that it is running again")
+    f:Hide()
+    OnlyAdsMove("back in the open world")
+
+    -- Combat alone does not hide chat.
+    W.FireEvent("ADDON_RESTRICTION_STATE_CHANGED", RESTRICTION.Combat, STATE.Activating)
+    OnlyAdsMove("combat")
+
+    -- Should a line be readable while the tab is not listening, it must not vanish.
+    W.FireEvent("ADDON_RESTRICTION_STATE_CHANGED", RESTRICTION.Chat, STATE.Active)
+    W.ClearLines()
+    W.Deliver("CHAT_MSG_CHANNEL", ad, "读得到的附魔师", "喊")
+    check(#AdLines() == 0 and #W.LinesOf(1) == 1, "an ad stays in 综合 while the tab cannot show it")
+    W.FireEvent("ADDON_RESTRICTION_STATE_CHANGED", RESTRICTION.Chat, STATE.Inactive)
+
+    -- The switch and the tab itself still work inside.
+    W.LockChat(true)
+    RunSlash("off")
+    eq(Events(5), "CHAT_MSG_CHANNEL CHAT_MSG_COMMUNITIES_CHANNEL",
+        "switching off leaves the frame as the client made it")
+    RunSlash("on")
+    TabIsSilent("switched on inside")
+    W.windows[5].active = false
+    W.FireEvent("UPDATE_CHAT_WINDOWS")
+    W.FlushTimers()
+    eq(Events(5), tabEvents, "a closed tab gives its events back, so the frame can be used again")
+    RunSlash("rebuild")
+    W.FlushTimers()
+    TabIsSilent("rebuilt inside")
+    W.LockChat(false)
+    OnlyAdsMove("after all that")
+
+    -- /reload inside an instance: the saved tab is there, the state only has to be asked for.
+    W.events, W.filters, W.timers, W.frames, W.windows = {}, {}, {}, {}, {}
+    W.Install()
+    W.AddWindow(5, "附魔大水", 3, { SAY = true, YELL = true }, {})
+    W.joinedChannels[#W.joinedChannels + 1] = { id = 7, name = COMMUNITY, zone = 0 }
+    W.windows[1].channels[COMMUNITY] = 0
+    W.chatLocked = true
+    W.LoadAddon(root)
+    W.FireEvent("PLAYER_ENTERING_WORLD", false, true)
+    TabIsSilent("reloaded inside")
+    W.FlushTimers()
+    TabIsSilent("and settled")
+    W.LockChat(false)
+    OnlyAdsMove("left after a reload")
 end
 
 print(string.format("\n%d passed, %d failed", passed, failed))

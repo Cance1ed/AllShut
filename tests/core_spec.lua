@@ -123,6 +123,8 @@ local AD_CASES = {
     { "水门 1G", "water" },
     { "水 1G", "water" },
     { "1G水", "water" },
+    { "1金水", "water" },
+    { "水1金", "water" },
     { "1G一组水 要的M", "water" },
     { "1G 2组水", "water" },
     { "水一组1G", "water" },
@@ -275,6 +277,12 @@ local NON_AD_CASES = {
     "STSM正门 4=1 来D",
     "BWL 来DPS 3=2",
     "来N 4=1",
+    -- A number followed by 队 / 马 / 门 is not a price (they share a byte with 金).
+    "水3队",
+    "去水 5马",
+    "拉人 2队 集合",
+    "面包给2队",
+    "大家来开箱 1队 集合",
 }
 
 for _, msg in ipairs(NON_AD_CASES) do
@@ -325,8 +333,26 @@ do
     info = C.Classify("裁缝代工 符文布包 1G", { enchant = true, water = true, extraKeywords = "制皮、炼金" })
     check(not info.ad, "custom keyword list does not catch unrelated text")
 
+    -- A keyword moves every line it is in, also the kinds that are otherwise
+    -- kept: group calls, questions and buyers.
+    for _, case in ipairs({
+        { "金团", "MC金团 来治疗 4=1" },
+        { "裁缝", "有人会裁缝吗" },
+        { "裁缝", "求裁缝做个月布包 材料自备" },
+        { "硬甲皮", "收购硬甲皮" },
+    }) do
+        local word, msg = case[1], case[2]
+        check(not C.Classify(msg, OPTS).ad, "kept without the keyword: " .. msg)
+        info = C.Classify(msg, { extraKeywords = word })
+        check(info.ad and info.custom, "moved by the keyword " .. word .. ": " .. msg)
+    end
+
     info = C.Classify("附魔十字军 15G", { enchant = false, water = false })
     check(not info.ad, "both categories off means no automatic ads")
+
+    info = C.Classify("附魔十字军16G，要的M", OPTS)
+    check(C.Classify("你好", OPTS, info) == info and not info.ad and not info.enchant and info.escore == 0,
+        "a reused result table is reset")
 
     local parsed = C.ParseKeywords(" 裁缝，制皮、炼金 ; 工程\n制皮, FM ")
     check(#parsed == 5, "ParseKeywords count", "got " .. #parsed)
@@ -385,6 +411,8 @@ local NORM_CASES = {
     { "65法伤，，，。100治疗", "65法伤，100治疗" },
     { "附魔\n附魔\n价格美丽", "附魔 价格美丽" },
     { "！！！附魔十字军16G！！！", "附魔十字军16G" },
+    -- Chat text spells a visible "|" as "||"; a lone one would start markup.
+    { "附魔｜十字军||TOP", "附魔||十字军||TOP" },
 }
 
 for _, case in ipairs(NORM_CASES) do
@@ -473,6 +501,8 @@ local CHAT_CASES = {
     { "  你好  ", "  你好  ", false },
     { "正常聊天，没有重复。", "正常聊天，没有重复。", false },
     { "价格美丽！！！！，要的m~~~~", "价格美丽！，要的m~", true },
+    { "tank||cat||resto", "tank||cat||resto", false },
+    { "好||||好", "好||好", true },
 }
 
 for _, case in ipairs(CHAT_CASES) do

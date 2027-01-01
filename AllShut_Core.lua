@@ -6,42 +6,37 @@
 -- Encoding note: WoW runs Lua 5.1 over UTF-8 bytes. Lua character classes and
 -- quantifiers work on single bytes, so every multi-byte operation here is done
 -- on whole UTF-8 characters; patterns only put ASCII bytes in [classes].
+--
+-- Memory note: this code runs for every chat line. Characters are handled as
+-- numbers in arrays that are reused for the whole session, and lookup tables
+-- are built once, so a line costs one or two strings instead of hundreds of
+-- short-lived objects. tests/memory_bench.js measures it.
 
 local Core = {}
 AllShutCore = Core
 
-local strfind, strlower = string.find, string.lower
-local strsub, strgsub, strmatch = string.sub, string.gsub, string.match
-local strbyte = string.byte
-local tinsert, tremove, tconcat = table.insert, table.remove, table.concat
+local strfind, strsub, strgsub = string.find, string.sub, string.gsub
+local strbyte, strchar, strgmatch = string.byte, string.char, string.gmatch
+local tconcat = table.concat
 local mathfloor, mathmin = math.floor, math.min
 
 -------------------------------------------------------------------------------
 -- Small helpers
 -------------------------------------------------------------------------------
 
+local LOWER = {}
+for b = 65, 90 do LOWER[strchar(b)] = strchar(b + 32) end
+
 local function asciiLower(s)
-    return (strgsub(s or "", "[A-Z]", function(c) return strlower(c) end))
+    if not strfind(s, "[A-Z]") then return s end
+    return (strgsub(s, "[A-Z]", LOWER))
 end
 
--- Split a UTF-8 string into whole code points so slices never cut a Chinese
--- character in half.
-local function utf8chars(s)
-    local chars, i, n = {}, 1, #s
-    while i <= n do
-        local b = strbyte(s, i) or 0
-        local len = 1
-        if b >= 240 then len = 4
-        elseif b >= 224 then len = 3
-        elseif b >= 192 then len = 2 end
-        local last = i + len - 1
-        if last > n then last = n end
-        chars[#chars + 1] = strsub(s, i, last)
-        i = last + 1
-    end
-    return chars
+local function trimAscii(s)
+    s = strgsub(s, "^[ \t\r\n]+", "")
+    s = strgsub(s, "[ \t\r\n]+$", "")
+    return s
 end
-Core.Utf8Chars = utf8chars
 
 local function hasAny(s, list)
     for i = 1, #list do
@@ -50,72 +45,68 @@ local function hasAny(s, list)
     return false
 end
 
-local function hasAnyPattern(s, list)
+local function hasAnyPattern(s, list, init)
     for i = 1, #list do
-        if strfind(s, list[i]) then return true end
+        if strfind(s, list[i], init) then return true end
     end
     return false
 end
 
 local function countTerms(s, list, cap)
-    local seen, n = {}, 0
+    local n = 0
     for i = 1, #list do
-        local kw = list[i]
-        if not seen[kw] and strfind(s, kw, 1, true) then
-            seen[kw] = true
+        if strfind(s, list[i], 1, true) then
             n = n + 1
-            if cap and n >= cap then return n end
+            if n >= cap then return n end
         end
     end
     return n
 end
 
-local function trimAscii(s)
-    if not s then return "" end
-    s = strgsub(s, "^[ \t\r\n]+", "")
-    s = strgsub(s, "[ \t\r\n]+$", "")
-    return s
+-- "^term" patterns: with a start position they only match exactly there.
+local function Anchored(list)
+    local out = {}
+    for i = 1, #list do out[i] = "^" .. list[i] end
+    return out
 end
-Core.Trim = trimAscii
 
 -------------------------------------------------------------------------------
 -- Markup / icon handling
 -------------------------------------------------------------------------------
 
-local RAID_ICON_WORDS = {
-    "圆形", "大饼", "三角", "菱形", "紫菱", "方块", "月亮", "骷髅",
-    "十字", "红叉", "星星", "星",
-}
-
-local DECOR_SYMBOLS = {
-    "●", "■", "◆", "◇", "★", "☆", "▲", "▼", "►", "▶", "※",
-    "✿", "❀", "✦", "✧", "•", "·", "◎", "○", "□", "△", "▽",
-}
-
 -- Every known icon / decorative bullet becomes a comma so the text after it
 -- stays separated: "|T...|t良心附魔|T...|t附魔武器" -> "良心附魔，附魔武器".
-local function IconsToSeparators(s)
-    s = strgsub(s, "|T.-|t", "，")
-    s = strgsub(s, "|A.-|a", "，")
-    s = strgsub(s, "|K.-|k", "，")
-    s = strgsub(s, "|f.-|f", "，")
-    for i = 1, #RAID_ICON_WORDS do
-        s = strgsub(s, "{" .. RAID_ICON_WORDS[i] .. "}", "，")
-    end
-    for i = 1, #DECOR_SYMBOLS do
-        s = strgsub(s, DECOR_SYMBOLS[i], "，")
-    end
-    return s
-end
+local RAID_ICONS, DECOR_SYMBOLS = {}, {}
+for _, word in ipairs({
+    "圆形", "大饼", "三角", "菱形", "紫菱", "方块", "月亮", "骷髅",
+    "十字", "红叉", "星星", "星",
+}) do RAID_ICONS[word] = "，" end
+for _, symbol in ipairs({
+    "●", "■", "◆", "◇", "★", "☆", "▲", "▼", "►", "▶", "※",
+    "✿", "❀", "✦", "✧", "•", "◎", "○", "□", "△", "▽",
+}) do DECOR_SYMBOLS[symbol] = "，" end
 
 -- Strip colour/link wrappers but keep visible text. Icons become separators.
 local function StripMarkup(msg)
     local s = msg or ""
-    s = strgsub(s, "|c%x%x%x%x%x%x%x%x", "")   -- |cAARRGGBB
-    s = strgsub(s, "|cn[^:]-:", "")             -- |cnNAME:
-    s = strgsub(s, "|r", "")
-    s = strgsub(s, "|H.-|h(.-)|h", "%1")        -- links -> visible label
-    s = IconsToSeparators(s)
+    if strfind(s, "|", 1, true) then
+        s = strgsub(s, "|c%x%x%x%x%x%x%x%x", "")   -- |cAARRGGBB
+        s = strgsub(s, "|cn[^:]-:", "")             -- |cnNAME:
+        s = strgsub(s, "|r", "")
+        s = strgsub(s, "|H.-|h(.-)|h", "%1")        -- links -> visible label
+        s = strgsub(s, "|T.-|t", "，")
+        s = strgsub(s, "|A.-|a", "，")
+        s = strgsub(s, "|K.-|k", "，")
+        s = strgsub(s, "|f.-|f", "，")
+    end
+    if strfind(s, "{", 1, true) then
+        s = strgsub(s, "{([^{}]*)}", RAID_ICONS)
+    end
+    -- All listed symbols are three-byte characters that start with 0xE2.
+    if strfind(s, "\226", 1, true) then
+        s = strgsub(s, "\226[\128-\191][\128-\191]", DECOR_SYMBOLS)
+    end
+    if strfind(s, "·", 1, true) then s = strgsub(s, "·", "，") end
     return s
 end
 Core.StripMarkup = StripMarkup
@@ -123,7 +114,7 @@ Core.StripMarkup = StripMarkup
 -- Lower-cased visible text used for keyword matching only.
 local function MatchText(msg)
     local s = StripMarkup(msg)
-    s = strgsub(s, "[\r\n\t]", " ")
+    if strfind(s, "[\r\n\t]") then s = strgsub(s, "[\r\n\t]", " ") end
     return asciiLower(s)
 end
 
@@ -154,13 +145,20 @@ local ENCHANT_EFFECT_TERMS = {
     "精神", "力量", "敏捷", "属性",
 }
 
+local SPELL_POWER_TERMS = { "法强", "法伤", "法术强度" }
+local HEALING_TERMS = { "治疗强度", "治疗效果" }
+local SIGNATURE_TERMS = { "法强", "法伤", "十字军", "启示", "洞察" }
+
 -- Shorthand units that can follow a number: 65法伤, 100治疗, 16法强, 10耐,
 -- 4属, 8移速, 65伤, 100疗, 10军 ...  Distinct hits add confidence.
-local ENCHANT_NUMERIC_UNITS = {
+local ENCHANT_NUMERIC_PATTERNS = {
     "法强", "法伤", "法术强度", "治疗强度", "治疗", "疗", "耐", "智", "敏",
     "力", "精", "属", "防", "移速", "攻速", "法速", "全抗", "火抗", "冰抗",
     "自然抗", "奥抗", "暗抗", "军", "伤",
 }
+for i = 1, #ENCHANT_NUMERIC_PATTERNS do
+    ENCHANT_NUMERIC_PATTERNS[i] = "%d+%s*" .. ENCHANT_NUMERIC_PATTERNS[i]
+end
 
 -- Water / portal / food service words. A bare word scores too little by
 -- itself; with a price, "免费", or a second service word it becomes an ad.
@@ -177,16 +175,22 @@ local WATER_STRONG_PATTERNS = {
     "水%s*／%s*门",
 }
 
+-- "G" stands for the currency and is expanded to "g" and "金" below.
 local WATER_PRICE_PATTERNS = {
-    "水%s*[%d%.]+%s*[gG金]",              -- 水1G, 水 1.5G, 水1金
-    "水%s*/%s*[%d%.]+%s*[gG金]",           -- 水/1G
-    "水%s*一%s*组%s*[%d%.]+%s*[gG金]",      -- 水一组1G
-    "水%s*%d*%s*组%s*[%d%.]+%s*[gG金]",    -- 水2组1G
-    "%d+%.?%d*%s*[gG金]%s*水",             -- 1G水, 1G 水, 1金水
-    "%d+%.?%d*%s*[gG金]%s*的%s*水",         -- 1G的水
-    "%d+%.?%d*%s*[gG金]%s*一%s*组%s*水",    -- 1G一组水
-    "%d+%.?%d*%s*[gG金]%s*%d*%s*组%s*水",  -- 1G2组水
+    "水%s*[%d%.]+%s*G",              -- 水1G, 水 1.5G, 水1金
+    "水%s*/%s*[%d%.]+%s*G",           -- 水/1G
+    "水%s*一%s*组%s*[%d%.]+%s*G",      -- 水一组1G
+    "水%s*%d*%s*组%s*[%d%.]+%s*G",    -- 水2组1G
+    "%d%.?%s*G%s*水",                 -- 1G水, 1G 水, 1金水
+    "%d%.?%s*G%s*的%s*水",             -- 1G的水
+    "%d%.?%s*G%s*一%s*组%s*水",        -- 1G一组水
+    "%d%.?%s*G%s*%d*%s*组%s*水",      -- 1G2组水
 }
+for i = 1, #WATER_PRICE_PATTERNS do
+    local pattern = WATER_PRICE_PATTERNS[i]
+    WATER_PRICE_PATTERNS[i] = strgsub(pattern, "G", "g")
+    WATER_PRICE_PATTERNS[#WATER_PRICE_PATTERNS + 1] = strgsub(pattern, "G", "金")
+end
 
 local CHAT_LIKE_PATTERNS = {
     "哪个好", "还是", "请问", "问下", "求问", "怎么", "为什么", "值不值",
@@ -225,10 +229,6 @@ local SHOP_CUES = {
     "在线附魔", "在线等老板",
 }
 
-local ONLINE_ENDINGS = {
-    "在线", "接单中", "秒做中",
-}
-
 -- Lockpicking / chest-opening services.
 local LOCK_STRONG_TERMS = {
     "开锁", "开锁匠", "代开箱", "解锁箱子",
@@ -249,6 +249,8 @@ local BUFF_FULL_TERMS = {
 local BUFF_SHORT_TERMS = {
     "耐力", "精神", "智力", "力量", "敏捷", "王者", "韧性", "韧",
 }
+local BUFF_FULL_ANCHORED = Anchored(BUFF_FULL_TERMS)
+local BUFF_SHORT_ANCHORED = Anchored(BUFF_SHORT_TERMS)
 local BUFF_REQUEST_CUES = {
     "求", "求个", "求一个", "要个", "要一个", "要buff", "要个buff",
     "给个", "给点", "给一下", "给一个", "给我个", "给我来", "来个", "来点",
@@ -273,50 +275,42 @@ local GROUP_LITERAL_CUES = {
     "缺坦", "缺奶", "缺输出", "缺dps", "缺治疗",
 }
 
-local GROUP_CALL_CHINESE_ROLES = {
-    "治疗", "奶", "坦", "输出", "法师", "牧师", "术士", "猎人", "盗贼",
-    "战士", "骑士", "小德", "德鲁伊", "萨满", "术法", "法爷",
-}
-
+-- "来治疗", "缺个奶", "补一个坦" ... and "来T", "缺N", "来个D", where the
+-- letter must not be the start of a longer word.
 local GROUP_CALL_PREFIXES = {
     "来", "来个", "来一个", "来1个", "缺", "缺个", "缺一个",
     "补", "补个", "补一个", "补1个",
 }
-
--- Pre-build literal "来+role" phrases.
-local GROUP_CALL_PHRASES = {}
-for _, p in ipairs(GROUP_CALL_PREFIXES) do
-    for _, r in ipairs(GROUP_CALL_CHINESE_ROLES) do
-        GROUP_CALL_PHRASES[#GROUP_CALL_PHRASES + 1] = p .. r
-    end
-end
-
--- "来T", "缺N", "来个D" etc. need an ASCII boundary after the letter.
-local GROUP_CALL_ASCII_PREFIXES = GROUP_CALL_PREFIXES
-local GROUP_CALL_ASCII_ROLES = { "t", "n", "d" }
+local GROUP_ROLES_ANCHORED = Anchored({
+    "治疗", "奶", "坦", "输出", "法师", "牧师", "术士", "猎人", "盗贼",
+    "战士", "骑士", "小德", "德鲁伊", "萨满", "术法", "法爷",
+    "[tnd]$", "[tnd][^a-z0-9]",
+})
 
 -------------------------------------------------------------------------------
 -- Classification
 -------------------------------------------------------------------------------
 
+local function IsAlnumByte(b)
+    return b ~= nil and ((b >= 97 and b <= 122) or (b >= 48 and b <= 57))
+end
+
 local function HasFM(s)
     -- Standalone "FM" (not inside an English word). Chinese neighbours are fine.
-    local init = 1
-    while true do
-        local a, b = strfind(s, "fm", init, true)
-        if not a then return false end
-        local prev = a > 1 and strsub(s, a - 1, a - 1) or ""
-        local nxt = b < #s and strsub(s, b + 1, b + 1) or ""
-        local prevAlnum = prev ~= "" and strfind(prev, "[a-z0-9]") ~= nil
-        local nextAlnum = nxt ~= "" and strfind(nxt, "[a-z0-9]") ~= nil
-        if not prevAlnum and not nextAlnum then return true end
-        init = b + 1
+    local a, b = strfind(s, "fm", 1, true)
+    while a do
+        if not (a > 1 and IsAlnumByte(strbyte(s, a - 1)))
+            and not IsAlnumByte(strbyte(s, b + 1)) then
+            return true
+        end
+        a, b = strfind(s, "fm", b + 1, true)
     end
+    return false
 end
 
 local function HasPrice(s)
     -- Accept both "1G"/"1g" and Chinese "1金"/"1.5金" price units.
-    return strfind(s, "%d+%.?%d*%s*[gG金]") ~= nil
+    return strfind(s, "%d%.?%s*g") ~= nil or strfind(s, "%d%.?%s*金") ~= nil
 end
 
 -- Ad shorthand "要的M" / "MM" / "M我" at the end of a line. Checks that the
@@ -325,73 +319,44 @@ local function HasTrailingM(s)
     local a = strfind(s, "m+%s*$")
     if not a then return false end
     if a == 1 then return true end
-    local prev = strsub(s, a - 1, a - 1)
-    return strfind(prev, "[a-z]") == nil
-end
-
--- Whole UTF-8 character ending just before pos (1-based).
-local function PrevChar(s, pos)
-    local i = pos - 1
-    if i < 1 then return "" end
-    local guard = 0
-    while i > 1 and guard < 4 do
-        local b = strbyte(s, i) or 0
-        if b >= 128 and b < 192 then
-            i = i - 1
-            guard = guard + 1
-        else
-            break
-        end
-    end
-    return strsub(s, i, pos - 1)
+    local prev = strbyte(s, a - 1)
+    return prev < 97 or prev > 122
 end
 
 -- "人在桥头" / "人在铁炉堡" is a shop cue; "有人在铁炉堡开门吗？" is not.
 local function HasRenZai(s)
-    local init = 1
-    while true do
-        local a = strfind(s, "人在", init, true)
-        if not a then return false end
-        local prev = PrevChar(s, a)
-        if prev ~= "有" and prev ~= "没" then return true end
-        init = a + 1
+    local a = strfind(s, "人在", 1, true)
+    while a do
+        if a <= 3 or not (strfind(s, "^有", a - 3) or strfind(s, "^没", a - 3)) then
+            return true
+        end
+        a = strfind(s, "人在", a + 1, true)
     end
+    return false
 end
 
 -- "十字军16G 在线" / "在线接单" is a shop cue; "在线等，附魔多少钱" is not.
+-- "现在在线" without a price/contact is usually chat, but at the end of an ad
+-- it almost always means "in business".
 local function HasOnlineCue(s)
-    for i = 1, #ONLINE_ENDINGS do
-        local ending = ONLINE_ENDINGS[i]
-        local cost = #ending
-        if #s >= cost and strsub(s, #s - cost + 1) == ending then
-            -- "现在在线" / "刚在线" without a price/contact is usually chat,
-            -- but at the end of an ad it almost always means "in business".
-            return true
-        end
-    end
-    return strfind(s, "^在线%s*附魔", 1) ~= nil
+    return strfind(s, "在线$") ~= nil
+        or strfind(s, "接单中$") ~= nil
+        or strfind(s, "秒做中$") ~= nil
+        or strfind(s, "^在线%s*附魔") ~= nil
         or strfind(s, "附魔师在线", 1, true) ~= nil
         or strfind(s, "在线营业", 1, true) ~= nil
 end
 
-local function HasRoleCall(s)
-    for i = 1, #GROUP_CALL_PHRASES do
-        if strfind(s, GROUP_CALL_PHRASES[i], 1, true) then return true end
-    end
-    for i = 1, #GROUP_CALL_ASCII_PREFIXES do
-        local prefix = GROUP_CALL_ASCII_PREFIXES[i]
-        for j = 1, #GROUP_CALL_ASCII_ROLES do
-            local phrase = prefix .. GROUP_CALL_ASCII_ROLES[j]
-            local init = 1
-            while true do
-                local a, b = strfind(s, phrase, init, true)
-                if not a then break end
-                local nxt = b < #s and strsub(s, b + 1, b + 1) or ""
-                if nxt == "" or not strfind(nxt, "[a-z0-9]") then
-                    return true
-                end
-                init = b + 1
-            end
+-- Does one of the prefixes occur with one of the anchored patterns directly
+-- behind it (or behind white space when skipSpace is set)?
+local function PrefixThenTerm(s, prefixes, anchored, skipSpace)
+    for i = 1, #prefixes do
+        local from, to = strfind(s, prefixes[i], 1, true)
+        while from do
+            local pos = to + 1
+            if skipSpace then pos = strfind(s, "%S", pos) end
+            if pos and hasAnyPattern(s, anchored, pos) then return true end
+            from, to = strfind(s, prefixes[i], from + 1, true)
         end
     end
     return false
@@ -399,272 +364,203 @@ end
 
 local function IsGroupLike(s)
     -- 4=1, 3=2, ...
-    if strfind(s, "%d%s*=%s*%d") then return true end
-    if hasAny(s, GROUP_LITERAL_CUES) then return true end
-    return HasRoleCall(s)
+    return strfind(s, "%d%s*=%s*%d") ~= nil
+        or hasAny(s, GROUP_LITERAL_CUES)
+        or PrefixThenTerm(s, GROUP_CALL_PREFIXES, GROUP_ROLES_ANCHORED, false)
 end
 
-local function IsChatLike(s)
-    return hasAnyPattern(s, CHAT_LIKE_PATTERNS)
-end
-
-local function IsBuyingLike(s)
-    return hasAnyPattern(s, BUYING_PATTERNS)
-end
-
-local function HasBusinessCue(s)
-    return hasAny(s, BUSINESS_CUES) or HasTrailingM(s)
-        or strfind(s, "m我", 1, true) ~= nil or strfind(s, "mm我", 1, true) ~= nil
-        or HasRenZai(s) or HasOnlineCue(s)
-end
-
-local function HasShopCue(s)
-    return hasAny(s, SHOP_CUES) or HasTrailingM(s)
-        or strfind(s, "m我", 1, true) ~= nil or strfind(s, "mm我", 1, true) ~= nil
+local function HasContactCue(s)
+    return HasTrailingM(s) or strfind(s, "m我", 1, true) ~= nil
         or HasRenZai(s) or HasOnlineCue(s)
 end
 
 -- Is this line asking for class buffs?
 local function IsBuffRequest(s)
-    local literalBuff = strfind(s, "buff", 1, true) ~= nil
-    local cue = hasAny(s, BUFF_REQUEST_CUES)
-    if literalBuff and cue then return true end
+    if not hasAny(s, BUFF_REQUEST_CUES) then return false end
+    if strfind(s, "buff", 1, true) then return true end
 
-    local fullHits = countTerms(s, BUFF_FULL_TERMS, 2)
-    local shortHits = countTerms(s, BUFF_SHORT_TERMS, 3)
-    local totalHits = fullHits + shortHits
-    if totalHits == 0 then return false end
+    -- "耐力 王者 力量 求一套" / "求耐力 王者 力量" style.
+    local hits = countTerms(s, BUFF_FULL_TERMS, 2) + countTerms(s, BUFF_SHORT_TERMS, 2)
+    if hits == 0 then return false end
+    if hits >= 2 then return true end
 
-    if cue then
-        local gearLike = hasAny(s, GEAR_WORDS)
-        for i = 1, #BUFF_DIRECT_PREFIXES do
-            local prefix = BUFF_DIRECT_PREFIXES[i]
-            -- Full buff names: "给个力量祝福", "来个爪子", "求个增益".
-            for j = 1, #BUFF_FULL_TERMS do
-                if strfind(s, prefix .. "%s*" .. BUFF_FULL_TERMS[j]) then
-                    return true
-                end
-            end
-            -- Bare attributes: "求个耐力", "给个王者", "上个力量". Skip when
-            -- the line talks about gear ("求个耐力装备").
-            if not gearLike then
-                for j = 1, #BUFF_SHORT_TERMS do
-                    if strfind(s, prefix .. "%s*" .. BUFF_SHORT_TERMS[j]) then
-                        return true
-                    end
-                end
-            end
-        end
-        -- "耐力 王者 力量 求一套" / "求耐力 王者 力量" style.
-        if totalHits >= 2 then return true end
+    -- Full buff names: "给个力量祝福", "来个爪子", "求个增益".
+    if PrefixThenTerm(s, BUFF_DIRECT_PREFIXES, BUFF_FULL_ANCHORED, true) then
+        return true
     end
-    return false
+    -- Bare attributes: "求个耐力", "给个王者", "上个力量". Skip when the line
+    -- talks about gear ("求个耐力装备").
+    return not hasAny(s, GEAR_WORDS)
+        and PrefixThenTerm(s, BUFF_DIRECT_PREFIXES, BUFF_SHORT_ANCHORED, true)
 end
+
+local slotSeen, slotRound = {}, 0
 
 local function CountBracketSlots(s)
-    local n, seen = 0, {}
-    for inside in string.gmatch(s, "【([^】]+)】") do
-        local w = trimAscii(inside)
-        if BRACKET_SLOT_WORDS[w] and not seen[w] then
-            seen[w] = true
+    if not strfind(s, "【", 1, true) then return 0 end
+    slotRound = slotRound + 1
+    local n = 0
+    for inside in strgmatch(s, "【([^】]+)】") do
+        local word = trimAscii(inside)
+        if BRACKET_SLOT_WORDS[word] and slotSeen[word] ~= slotRound then
+            slotSeen[word] = slotRound
             n = n + 1
         end
     end
     return n
 end
 
-local function CountNumericUnits(s)
-    local seen, n = {}, 0
-    for i = 1, #ENCHANT_NUMERIC_UNITS do
-        local unit = ENCHANT_NUMERIC_UNITS[i]
-        if not seen[unit] and strfind(s, "%d+%s*" .. unit) then
-            seen[unit] = true
+local function CountNumericUnits(s, cap)
+    if not strfind(s, "%d") then return 0 end
+    local n = 0
+    for i = 1, #ENCHANT_NUMERIC_PATTERNS do
+        if strfind(s, ENCHANT_NUMERIC_PATTERNS[i]) then
             n = n + 1
+            if n >= cap then return n end
         end
     end
     return n
 end
+
+local function EnchantScore(s, explicitEnchant, explicitBusiness, business)
+    local score = 0
+    if explicitEnchant then score = score + 7 end
+    if explicitBusiness then score = score + 5 end
+    if strfind(s, "十字军", 1, true) then score = score + 4 end
+
+    local qishi = strfind(s, "启示", 1, true) ~= nil
+    local dongcha = strfind(s, "洞察", 1, true) ~= nil
+    if qishi and dongcha then
+        score = score + 3
+    elseif qishi or dongcha then
+        score = score + 2
+    end
+
+    if hasAny(s, SPELL_POWER_TERMS) then score = score + 2 end
+    if hasAny(s, HEALING_TERMS) then score = score + 2 end
+    if strfind(s, "%d+%s*治疗") or strfind(s, "%d+%s*疗") then score = score + 1 end
+
+    score = score + countTerms(s, ENCHANT_EFFECT_TERMS, 4)
+    score = score + mathmin(countTerms(s, ENCHANT_SLOT_TERMS, 3) + CountBracketSlots(s), 3)
+    local nums = CountNumericUnits(s, 3)
+    score = score + nums
+
+    -- Shorthand ads without "附魔": "65法伤，价格美丽，要的M",
+    -- "十字军16G 价格优惠 要的M". A shop cue plus concrete enchant
+    -- shorthand is enough to separate these from ordinary trade chatter.
+    if business and (nums > 0 or hasAny(s, SIGNATURE_TERMS)) then score = score + 5 end
+    return score
+end
+
+local function WaterScore(s, strongWater, bareWaterPrice, cued)
+    if strongWater then return 6 end
+    local score = bareWaterPrice and 4 or 0
+    local openTask = strfind(s, "开门任务", 1, true)
+        or strfind(s, "开门事件", 1, true)
+        or strfind(s, "安其拉开门", 1, true)
+    local terms = countTerms(s, WATER_TERMS, 3)
+    if openTask then terms = terms - 1 end   -- its 开门 is not a portal service
+    if terms <= 0 then return score end
+    if cued then
+        -- One service word + price/free/shop-style contact is already enough
+        -- (4); a second service word adds extra.
+        return score + 4 + mathmin(terms - 1, 1)
+    end
+    return score + (terms >= 2 and 4 or 1)
+end
+
+local MAX_KEYWORDS = 30
 
 --- Parse the user's custom keyword text into a lower-case, de-duplicated list.
 -- Separators: comma (ASCII or Chinese), 、, semicolon, or newline.
 function Core.ParseKeywords(text)
     local out, seen = {}, {}
-    if type(text) ~= "string" or text == "" then return out end
-    local cur = {}
-    local function flush()
-        if #cur == 0 then return end
-        local word = asciiLower(trimAscii(tconcat(cur)))
-        cur = {}
+    if type(text) ~= "string" then return out end
+    text = strgsub(text, "，", ",")
+    text = strgsub(text, "、", ",")
+    text = strgsub(text, "；", ",")
+    for word in strgmatch(text, "[^,;\r\n]+") do
+        word = asciiLower(trimAscii(word))
         if word ~= "" and not seen[word] then
             seen[word] = true
             out[#out + 1] = word
+            if #out >= MAX_KEYWORDS then break end
         end
     end
-    local chars = utf8chars(text)
-    for i = 1, #chars do
-        local ch = chars[i]
-        if ch == "," or ch == "，" or ch == "、" or ch == ";" or ch == "；"
-            or ch == "\r" or ch == "\n" then
-            flush()
-            if #out >= 30 then break end
-        else
-            cur[#cur + 1] = ch
-        end
-    end
-    if #out < 30 then flush() end
     return out
 end
 
-local function BuildExtraList(opts)
-    if opts.extraList then return opts.extraList end
-    if opts.extraKeywords then return Core.ParseKeywords(opts.extraKeywords) end
-    return nil
-end
+local NO_OPTIONS = {}
 
 --- Classify a raw chat message.
 -- @param msg   message text (without sender/channel prefix)
 -- @param opts  { enchant=bool, water=bool, lock=bool, buffRequest=bool,
 --                extraList={...}, extraKeywords="a,b" }
+-- @param info  optional result table to fill again instead of a new one
 -- @return { ad=bool, enchant=bool, water=bool, lock=bool, buff=bool,
 --           custom=bool, escore=number, wscore=number }
-function Core.Classify(msg, opts)
-    opts = opts or {}
-    local info = {
-        ad = false, enchant = false, water = false, lock = false,
-        buff = false, custom = false, escore = 0, wscore = 0,
-    }
+function Core.Classify(msg, opts, info)
+    opts = opts or NO_OPTIONS
+    info = info or {}
+    info.ad, info.enchant, info.water, info.lock = false, false, false, false
+    info.buff, info.custom, info.escore, info.wscore = false, false, 0, 0
     if type(msg) ~= "string" or msg == "" then return info end
 
     local s = MatchText(msg)
     if s == "" then return info end
 
-    -- 1. Custom keywords always win.
-    local extras = BuildExtraList(opts)
-    if extras and #extras > 0 then
-        for i = 1, #extras do
-            local kw = extras[i]
-            if kw ~= "" and strfind(s, kw, 1, true) then
-                info.custom = true
-                break
-            end
-        end
+    -- 1. Custom keywords always win, also over the checks below that keep
+    --    group calls, questions and buyers in normal chat.
+    local extras = opts.extraList
+    if not extras and opts.extraKeywords then
+        extras = Core.ParseKeywords(opts.extraKeywords)
     end
+    if extras and hasAny(s, extras) then info.custom, info.ad = true, true end
 
     -- 2. Explicit service markers.
     local explicitEnchant = hasAny(s, ENCHANT_EXPLICIT) or HasFM(s)
     local strongWater = hasAnyPattern(s, WATER_STRONG_PATTERNS)
-    local bareWaterPrice = false
-    if not strongWater then
-        bareWaterPrice = hasAnyPattern(s, WATER_PRICE_PATTERNS)
-    end
+    local bareWaterPrice = not strongWater and hasAnyPattern(s, WATER_PRICE_PATTERNS)
     local explicitBusiness = strfind(s, "在线营业", 1, true) ~= nil
-    local explicitService = explicitEnchant or strongWater or bareWaterPrice
-        or explicitBusiness
-    local price = HasPrice(s)
-    local free = strfind(s, "免费", 1, true) ~= nil
+    local contact = HasContactCue(s)
+    local business = contact or hasAny(s, BUSINESS_CUES)
+    local cued = business or HasPrice(s) or strfind(s, "免费", 1, true) ~= nil
 
     -- Lockpicking services and buff requests.
-    local strongLock = hasAny(s, LOCK_STRONG_TERMS)
-    local weakLock = (not strongLock) and hasAny(s, LOCK_WEAK_TERMS)
-        and (price or free or HasBusinessCue(s))
-    local lockHit = opts.lock ~= false and (strongLock or weakLock)
+    local lockHit = opts.lock ~= false
+        and (hasAny(s, LOCK_STRONG_TERMS) or (cued and hasAny(s, LOCK_WEAK_TERMS)))
     local buffHit = opts.buffRequest ~= false and IsBuffRequest(s)
 
     -- 3. Dungeon / group calls ("神庙任务队来治疗 3=2") mention 治疗 but are
     --    not service ads. Keep them unless a clear service marker is present.
-    if IsGroupLike(s) and not explicitService then
+    if not (explicitEnchant or strongWater or bareWaterPrice or explicitBusiness)
+        and IsGroupLike(s) then
         return info
     end
 
-    -- 4. Questions and price checks ("十字军和法伤哪个好", "附魔多少钱")
-    --    stay in normal chat unless the line also reads like a shop post.
-    --    Explicit buff requests ("求个buff") bypass this gate; lockpicking
-    --    questions ("开锁怎么练") do not.
-    if IsChatLike(s) and not explicitBusiness and not HasShopCue(s)
-        and not buffHit then
-        return info
-    end
-    if IsBuyingLike(s) and not explicitBusiness and not strongWater
-        and not buffHit then
-        return info
+    if not explicitBusiness and not buffHit then
+        -- 4. Questions and price checks ("十字军和法伤哪个好", "附魔多少钱")
+        --    stay in normal chat unless the line also reads like a shop post.
+        --    Explicit buff requests ("求个buff") bypass this gate; lockpicking
+        --    questions ("开锁怎么练") do not.
+        if hasAnyPattern(s, CHAT_LIKE_PATTERNS) and not contact
+            and not hasAny(s, SHOP_CUES) then
+            return info
+        end
+        if not strongWater and hasAnyPattern(s, BUYING_PATTERNS) then return info end
     end
 
-    -- 5. Enchant score.
-    local escore = 0
+    -- 5. Category scores.
     if opts.enchant ~= false then
-        if explicitEnchant then escore = escore + 7 end
-        if explicitBusiness then escore = escore + 5 end
-        if strfind(s, "十字军", 1, true) then escore = escore + 4 end
-
-        local qishi = strfind(s, "启示", 1, true) ~= nil
-        local dongcha = strfind(s, "洞察", 1, true) ~= nil
-        if qishi or dongcha then
-            escore = escore + 2
-            if qishi and dongcha then escore = escore + 1 end
-        end
-
-        if hasAny(s, { "法强", "法伤", "法术强度" }) then escore = escore + 2 end
-        if hasAny(s, { "治疗强度", "治疗效果" }) then escore = escore + 2 end
-        if strfind(s, "%d+%s*治疗") or strfind(s, "%d+%s*疗") then
-            escore = escore + 1
-        end
-
-        escore = escore + countTerms(s, ENCHANT_EFFECT_TERMS, 4)
-
-        local slots = countTerms(s, ENCHANT_SLOT_TERMS, 3) + CountBracketSlots(s)
-        if slots > 3 then slots = 3 end
-        escore = escore + slots
-
-        local nums = CountNumericUnits(s)
-        if nums > 3 then nums = 3 end
-        escore = escore + nums
-
-        -- Shorthand ads without "附魔": "65法伤，价格美丽，要的M",
-        -- "十字军16G 价格优惠 要的M". A shop cue plus concrete enchant
-        -- shorthand is enough to separate these from ordinary trade chatter.
-        if HasBusinessCue(s)
-            and (nums > 0 or hasAny(s, { "法强", "法伤", "十字军", "启示", "洞察" })) then
-            escore = escore + 5
-        end
+        info.escore = EnchantScore(s, explicitEnchant, explicitBusiness, business)
+        info.enchant = info.escore >= 6
     end
-
-    -- 6. Water / portal / food score.
-    local wscore = 0
     if opts.water ~= false then
-        if strongWater then wscore = wscore + 6 end
-        if bareWaterPrice then wscore = wscore + 4 end
-
-        if not strongWater then
-            local openTask = strfind(s, "开门任务", 1, true)
-                or strfind(s, "开门事件", 1, true)
-                or strfind(s, "安其拉开门", 1, true)
-            local termCount = 0
-            for i = 1, #WATER_TERMS do
-                local kw = WATER_TERMS[i]
-                if not (kw == "开门" and openTask)
-                    and strfind(s, kw, 1, true) then
-                    termCount = termCount + 1
-                end
-            end
-            if termCount > 0 then
-                if price or free or HasBusinessCue(s) then
-                    -- One service word + price/free/shop-style contact is
-                    -- already enough (4); a second service word adds extra.
-                    wscore = wscore + 4 + mathmin(termCount - 1, 1)
-                elseif termCount >= 2 then
-                    wscore = wscore + 4
-                else
-                    wscore = wscore + 1
-                end
-            end
-        end
+        info.wscore = WaterScore(s, strongWater, bareWaterPrice, cued)
+        info.water = info.wscore >= 4
     end
-
-    info.escore, info.wscore = escore, wscore
-    if opts.enchant ~= false and escore >= 6 then info.enchant = true end
-    if opts.water ~= false and wscore >= 4 then info.water = true end
-    if lockHit then info.lock = true end
-    if buffHit then info.buff = true end
+    info.lock = lockHit
+    info.buff = buffHit
     info.ad = info.custom or info.enchant or info.water or info.lock or info.buff
     return info
 end
@@ -673,17 +569,18 @@ end
 -- Message clean-up (collapse repeated phrases / icons)
 -------------------------------------------------------------------------------
 
--- Single-byte and multi-byte separator characters. Tables are keyed by whole
--- UTF-8 characters, never used in Lua byte classes.
-local SEP_ASCII = {
-    [","] = true, [";"] = true, ["/"] = true, ["|"] = true, ["~"] = true,
-    ["!"] = true, ["?"] = true, [" "] = true,
-}
-local SEP_UNICODE = {
-    ["，"] = true, ["；"] = true, ["／"] = true, ["｜"] = true, ["～"] = true,
-    ["！"] = true, ["？"] = true, ["、"] = true, ["。"] = true, ["　"] = true,
-}
-local SEP_OUTPUT = {
+-- The bytes of one UTF-8 character packed into a number.
+local function Pack(ch)
+    local packed = 0
+    for i = 1, #ch do packed = packed * 256 + strbyte(ch, i) end
+    return packed
+end
+
+local COMMA, SPACE, PIPE = Pack("，"), Pack(" "), Pack("|")
+
+-- Separator characters and the canonical one each of them is shown as.
+local SEPARATOR, SEPARATOR_TEXT = {}, {}
+for from, to in pairs({
     [","] = "，", ["，"] = "，",
     [";"] = "；", ["；"] = "；",
     ["/"] = "/", ["／"] = "/",
@@ -692,514 +589,430 @@ local SEP_OUTPUT = {
     ["!"] = "！", ["！"] = "！",
     ["?"] = "？", ["？"] = "？",
     ["、"] = "、", ["。"] = "。",
-    [" "] = " ", ["　"] = " ",
-}
-
-local function IsSeparator(ch)
-    return SEP_ASCII[ch] or SEP_UNICODE[ch]
+    [" "] = " ", ["　"] = " ", ["\t"] = " ", ["\r"] = " ", ["\n"] = " ",
+    ["·"] = "，",
+}) do
+    SEPARATOR[Pack(from)] = Pack(to)
+    SEPARATOR_TEXT[Pack(to)] = to
 end
+SEPARATOR_TEXT[PIPE] = "||"   -- how chat text spells a visible "|"
+for symbol in pairs(DECOR_SYMBOLS) do SEPARATOR[Pack(symbol)] = COMMA end
 
 -- Trailing punctuation kept for normal-chat cleaning (ads drop it).
-local SEP_TAIL_KEEP = {
-    ["！"] = true, ["？"] = true, ["。"] = true, ["~"] = true,
+local TAIL_KEEP = {
+    [Pack("！")] = true, [Pack("？")] = true, [Pack("。")] = true, [Pack("~")] = true,
 }
-
--- Add one canonical separator character to the pending separator run.
---   ad mode:   any separator run collapses to the first punctuation mark
---              (spaces around punctuation are dropped).
---   chat mode: identical punctuation runs collapse ("~~~~" -> "~"), distinct
---              punctuation is preserved ("？！"), spaces around punctuation
---              are dropped.
--- Returns true when an identical punctuation repeat was collapsed.
-local function AddSeparator(pending, canon, chatMode)
-    local last = pending[#pending]
-    if not last then
-        pending[1] = canon
-    elseif canon == " " then
-        -- Duplicate/loose spaces collapse to one; a space after punctuation
-        -- is simply dropped.
-        if last == " " then
-            -- already a single space
-        end
-    elseif last == " " then
-        pending[#pending] = canon
-    elseif canon == last then
-        return true
-    elseif chatMode then
-        pending[#pending + 1] = canon
-    end
-    return false
-end
-
--- Tokenize a raw message into content segments, the separator strings between
--- them, the trailing punctuation tail and a "repeated punctuation" flag.
--- Icons / decorative bullets become separators; leading separators are ignored.
-local function Tokenize(msg, chatMode)
-    local s = StripMarkup(msg or "")
-    s = strgsub(s, "[\r\n\t]", " ")
-
-    local chars = utf8chars(s)
-    local segments, seps = {}, {}
-    local cur, pending = {}, {}
-    local repeatedSep = false
-
-    local function FlushPending()
-        local str = tconcat(pending)
-        pending = {}
-        return str
-    end
-
-    for i = 1, #chars do
-        local ch = chars[i]
-        local canon = SEP_OUTPUT[ch]
-        if canon then
-            if #cur > 0 then
-                segments[#segments + 1] = tconcat(cur)
-                cur = {}
-                pending = {}
-                if AddSeparator(pending, canon, chatMode) then
-                    repeatedSep = true
-                end
-            elseif #segments > 0 then
-                if AddSeparator(pending, canon, chatMode) then
-                    repeatedSep = true
-                end
-            end
-            -- Separators before the first content character are dropped.
-        else
-            if #cur == 0 and #segments > 0 and #pending > 0 then
-                seps[#seps + 1] = FlushPending()
-            end
-            cur[#cur + 1] = ch
-        end
-    end
-
-    if #cur > 0 then
-        segments[#segments + 1] = tconcat(cur)
-    end
-    if #segments == 0 then
-        return segments, seps, "", false
-    end
-
-    local tail = ""
-    if chatMode then
-        local kept = {}
-        for i = 1, #pending do
-            if SEP_TAIL_KEEP[pending[i]] then
-                kept[#kept + 1] = pending[i]
-            end
-        end
-        tail = tconcat(kept)
-    end
-    return segments, seps, tail, repeatedSep
-end
-
--------------------------------------------------------------------------------
--- Clickable link protection for ordinary chat
--------------------------------------------------------------------------------
--- A chat hyperlink such as |cffffff00|Hquest:123:60|h[晋升印章]|h|r (or an
--- item link |cnIQ2:|Hitem:...|h[物品]|h|r) is swapped for a private-use UTF-8
--- placeholder character before normal-chat cleaning and restored afterwards.
--- This lets repeated links collapse (and links mixed with repeated text still
--- collapse correctly) while the surviving copy stays clickable with its
--- original colour/quest/item markup intact.
-
-local function MakeLinkPlaceholder(index)
-    -- Zero-based encoding so RestoreLinks can decode with +1 (index is 1-based).
-    local zero = index - 1
-    return string.char(0xEE, 0x80 + mathfloor(zero / 64), 0x80 + (zero % 64))
-end
-
-local function IsLinkPlaceholder(ch)
-    if type(ch) ~= "string" or #ch ~= 3 then return false end
-    local b1, b2, b3 = strbyte(ch, 1), strbyte(ch, 2), strbyte(ch, 3)
-    return b1 == 0xEE and b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF
-end
-
-local PLACEHOLDER_FIRST_BYTE = string.char(0xEE)
-
--- Replace every |H...|h label |h (with an optional directly adjacent colour
--- prefix such as |cAARRGGBB or |cnIQ2: and an optional trailing |r) by a
--- placeholder. Identical link bodies share one placeholder, even if a colour
--- wrapper differs. Returns protectedText, linksRawByIndex.
-local function ProtectLinks(raw)
-    local linksRaw, bodyToIndex = {}, {}
-    local out = {}
-    local pos, n = 1, #raw
-    while pos <= n do
-        local s, e = strfind(raw, "|H.-|h.-|h", pos)
-        if not s then
-            out[#out + 1] = strsub(raw, pos)
-            break
-        end
-        -- Optional colour prefix immediately before the |H...|h link.
-        local prefixStart = s
-        local before = strsub(raw, 1, s - 1)
-        local cs = strfind(before, "|c%x%x%x%x%x%x%x%x$")
-            or strfind(before, "|cn[^:|]-:$")
-        if cs then prefixStart = cs end
-        -- Optional |r directly after the link closes.
-        local endPos = e
-        if strsub(raw, e + 1, e + 2) == "|r" then endPos = e + 2 end
-
-        local body = strsub(raw, s, e)
-        local idx = bodyToIndex[body]
-        if not idx then
-            idx = #linksRaw + 1
-            bodyToIndex[body] = idx
-            linksRaw[idx] = strsub(raw, prefixStart, endPos)
-        end
-        if prefixStart > pos then
-            out[#out + 1] = strsub(raw, pos, prefixStart - 1)
-        end
-        out[#out + 1] = MakeLinkPlaceholder(idx)
-        pos = endPos + 1
-    end
-    return tconcat(out), linksRaw
-end
-
-local function RestoreLinks(text, linksRaw)
-    if not linksRaw or #linksRaw == 0 then return text end
-    local chars = utf8chars(text)
-    local out = {}
-    for i = 1, #chars do
-        local ch = chars[i]
-        if IsLinkPlaceholder(ch) then
-            local idx = (strbyte(ch, 2) - 0x80) * 64 + (strbyte(ch, 3) - 0x80) + 1
-            out[#out + 1] = linksRaw[idx] or ch
-        else
-            out[#out + 1] = ch
-        end
-    end
-    return tconcat(out)
-end
-
--- Byte weight of a segment for the normal-chat "is this block worth
--- collapsing" threshold. A link placeholder counts as 8 bytes so a single
--- clickable link repeated across separators ("[任务]，[任务]") is collapsed
--- while a single Chinese character ("好，好") is not.
-local function SegmentWeight(seg)
-    if not strfind(seg, PLACEHOLDER_FIRST_BYTE, 1, true) then
-        return #seg
-    end
-    local chars = utf8chars(seg)
-    local total = 0
-    for i = 1, #chars do
-        if IsLinkPlaceholder(chars[i]) then
-            total = total + 8
-        else
-            total = total + #chars[i]
-        end
-    end
-    return total
-end
-
--- Remove adjacent repeated blocks of whole segments:
--- "良心附魔，良心附魔，价格美丽" -> "良心附魔，价格美丽"
--- "A，B，A，B，C" -> "A，B，C"
--- In gentle (normal chat) mode a repeated block must weigh at least 4 bytes,
--- so casual "A B A B" / "no no" / "OK OK" stay intact while a repeated link
--- placeholder (weight 8) qualifies.
-local function BlockBytes(segments, start, len)
-    local total = 0
-    for k = 0, len - 1 do total = total + SegmentWeight(segments[start + k]) end
-    return total
-end
-
-local function CollapseSegments(segments, seps, gentle)
-    local changed = false
-    local i, n = 1, #segments
-    while i <= n do
-        local maxLen = mathfloor((n - i + 1) / 2)
-        local matchLen = nil
-        for len = 1, maxLen do
-            local same = true
-            for k = 0, len - 1 do
-                if segments[i + k] ~= segments[i + len + k] then
-                    same = false
-                    break
-                end
-            end
-            if same and (not gentle or BlockBytes(segments, i, len) >= 4) then
-                matchLen = len
-                break
-            end
-        end
-        if matchLen then
-            changed = true
-            local startJ = i + matchLen
-            while startJ + matchLen - 1 <= n do
-                local same = true
-                for k = 0, matchLen - 1 do
-                    if segments[startJ + k] ~= segments[i + k] then
-                        same = false
-                        break
-                    end
-                end
-                if not same then break end
-                for _ = 1, matchLen do
-                    tremove(segments, startJ)
-                    if startJ <= #seps then tremove(seps, startJ) end
-                end
-                n = #segments
-            end
-            -- Re-check at the same position for new adjacencies.
-        else
-            i = i + 1
-        end
-    end
-    return changed
-end
 
 -- ASCII decoration symbols whose 3+ runs are safe to collapse in normal chat
 -- ("+++++" -> "+", "=====" -> "="). Periods are intentionally excluded so
 -- ordinary ellipses "..." are preserved.
-local SYMBOL_RUN_COLLAPSE = {
-    ["+"] = true, ["*"] = true, ["="] = true, ["#"] = true, ["_"] = true,
-    ["-"] = true, ["^"] = true, ["<"] = true, [">"] = true, ["%"] = true,
-    ["&"] = true, ["@"] = true, ["$"] = true,
-}
+local RUN_SYMBOL = {}
+for symbol in strgmatch("+*=#_-^<>%&@$", ".") do RUN_SYMBOL[Pack(symbol)] = true end
 
-local function BlockHasNonAscii(c, start, len)
-    for k = 0, len - 1 do
-        if (strbyte(c[start + k], 1) or 0) >= 128 then return true end
+-- Characters that do not count when two messages are compared.
+local KEY_SKIP = {}
+for b = 0, 127 do
+    if strfind(strchar(b), "[%s%p]") then KEY_SKIP[b] = true end
+end
+for _, ch in ipairs({
+    "，", "。", "、", "；", "：", "！", "？", "（", "）", "【", "】", "《", "》",
+    "“", "”", "‘", "’", "·", "～", "—", "…", "￥", "％", "＋", "＝", "「", "」",
+    "『", "』", "〈", "〉", "　", "•", "●", "■", "◆", "★", "☆",
+}) do KEY_SKIP[Pack(ch)] = true end
+
+-- The message being cleaned, one entry per visible character:
+--   code[i]           the packed character (separators in canonical form), or a
+--                     negative number for a clickable link kept in one piece
+--   head[i], tail[i]  its byte range in `source`; head 0 means the canonical
+--                     separator has to be printed instead
+local source, size = "", 0
+local code, head, tail = {}, {}, {}
+
+-- Clickable links in ordinary chat: a chat hyperlink such as
+-- |cffffff00|Hquest:123:60|h[晋升印章]|h|r (or an item link starting with
+-- |cnIQ2:) is one entry, so repeated links collapse like any other repeated
+-- text while the surviving copy keeps its colour and stays clickable. Links
+-- with the same |H...|h body count as equal even if the colour differs.
+local LINK_PATTERNS = {
+    "^|c%x%x%x%x%x%x%x%x()|H.-|h.-|h",
+    "^|cn[^:|]-:()|H.-|h.-|h",
+    "^()|H.-|h.-|h",
+}
+local linkCount = 0
+local linkBody, linkHead, linkTail = {}, {}, {}
+
+-- Returns the last byte of the link starting at i and its number, or nil.
+local function ReadLink(msg, i)
+    local stop, bodyStart, _
+    for p = 1, #LINK_PATTERNS do
+        _, stop, bodyStart = strfind(msg, LINK_PATTERNS[p], i)
+        if stop then break end
     end
-    return false
+    if not stop then return nil end
+    local body = strsub(msg, bodyStart, stop)
+    if strfind(msg, "^|r", stop + 1) then stop = stop + 2 end
+    for k = 1, linkCount do
+        if linkBody[k] == body then return stop, k end
+    end
+    linkCount = linkCount + 1
+    linkBody[linkCount], linkHead[linkCount], linkTail[linkCount] = body, i, stop
+    return stop, linkCount
 end
 
--- Collapse repeats inside one separator-free segment:
---   3+ identical characters in a row ("++++") -> one
---   2+ back-to-back copies of a 2+ character block ("良心附魔良心附魔",
---   "65法伤65法伤", "MLD来个布甲DPS4=1MLD来个布甲DPS4=1") -> one
--- "MM" / "好好" (2-character doubled words) are left untouched.
---
--- In gentle (normal chat) mode, 3+ identical letters / digits / Chinese
--- characters are left alone so casual "哈哈哈" / "111" are not flattened;
--- "哈哈哈哈" still collapses through the 2-character block rule to "哈哈",
--- and 3+ repeated ASCII symbols ("++++") collapse to one.
-local function CollapseCharsInSegment(seg, gentle)
-    local c = utf8chars(seg)
-    local m, i = #c, 1
-    local changed = false
-    while i <= m do
-        local run = 1
-        while i + run <= m and c[i + run] == c[i] do run = run + 1 end
-        local collapseRun = false
-        if IsLinkPlaceholder(c[i]) then
-            -- A link placeholder stands for a whole multi-character link, so
-            -- even two adjacent copies "[任务][任务]" collapse to one.
-            collapseRun = run >= 2
-        elseif run >= 3 and (not gentle or SYMBOL_RUN_COLLAPSE[c[i]]) then
-            collapseRun = true
+local ICON_CLOSE = {
+    [strbyte("T")] = "|t", [strbyte("A")] = "|a",
+    [strbyte("K")] = "|k", [strbyte("f")] = "|f",
+}
+local BYTE_C, BYTE_H, BYTE_R = strbyte("c"), strbyte("H"), strbyte("r")
+local BYTE_PIPE, BYTE_BRACE = strbyte("|"), strbyte("{")
+local labelClose = 0   -- position of the |h that ends the link label being read
+
+-- Markup starting with the "|" at i: returns its last byte and the separator
+-- it stands for (nil for colours and link wrappers, which just disappear).
+local function ReadMarkup(msg, i)
+    if i == labelClose then return i + 1 end
+    local kind = strbyte(msg, i + 1)
+    local stop, _
+    if kind == BYTE_PIPE then
+        return i + 1, PIPE
+    elseif kind == BYTE_R then
+        return i + 1
+    elseif kind == BYTE_C then
+        _, stop = strfind(msg, "^|c%x%x%x%x%x%x%x%x", i)
+        if not stop then _, stop = strfind(msg, "^|cn[^:]-:", i) end
+        if stop then return stop end
+    elseif kind == BYTE_H then
+        _, stop = strfind(msg, "^|H.-|h", i)
+        local close = stop and strfind(msg, "|h", stop + 1, true)
+        if close then
+            labelClose = close
+            return stop
         end
-        if collapseRun then
-            -- Advertisement/aggressive mode flattens 3+ repeated characters,
-            -- but keeps two copies of an ASCII letter run so "bufffffff"
-            -- becomes "buff" instead of "buf".
-            local keep = 1
-            if not gentle and #c[i] == 1 and strfind(c[i], "[A-Za-z]") then
-                keep = 2
+    elseif ICON_CLOSE[kind] then
+        _, stop = strfind(msg, ICON_CLOSE[kind], i + 2, true)
+        if stop then return stop, COMMA end
+    end
+    return i, PIPE
+end
+
+local function Load(msg, keepLinks)
+    source, size, linkCount, labelClose = msg, 0, 0, 0
+    local i, bytes = 1, #msg
+    while i <= bytes do
+        local c = strbyte(msg, i)
+        local from, to, last = i, i, i
+        if c == BYTE_PIPE then
+            local stop, link
+            if keepLinks then stop, link = ReadLink(msg, i) end
+            if link then
+                last, c, from, to = stop, -link, linkHead[link], linkTail[link]
+            else
+                last, c = ReadMarkup(msg, i)
+                from = 0
             end
-            if run > keep then
-                for _ = 1, run - keep do tremove(c, i + 1) end
-                m = m - (run - keep)
-                changed = true
+        elseif c == BYTE_BRACE then
+            local _, stop, word = strfind(msg, "^{([^{}]*)}", i)
+            if word and RAID_ICONS[word] then last, c, from = stop, COMMA, 0 end
+        elseif c >= 192 then
+            last = mathmin(i + (c >= 240 and 3 or c >= 224 and 2 or 1), bytes)
+            to = last
+            for k = i + 1, last do c = c * 256 + strbyte(msg, k) end
+        end
+        if c then
+            local separator = SEPARATOR[c]
+            if separator and separator ~= c then c, from = separator, 0 end
+            size = size + 1
+            code[size], head[size], tail[size] = c, from, to
+        end
+        i = last + 1
+    end
+end
+
+-- Tidy the separators between the pieces of text.
+--   ads:    any run of separators shrinks to its first punctuation mark.
+--   chat:   identical punctuation shrinks ("~~~~" -> "~"), distinct
+--           punctuation is preserved ("？！").
+-- Spaces next to punctuation, leading separators and (except for ！？。~ in
+-- chat) trailing separators are dropped.
+-- Returns true when an identical punctuation repeat was shortened.
+local function MergeSeparators(chatMode)
+    local out, run, repeated = 0, 0, false
+    for i = 1, size do
+        local c = code[i]
+        local keep = true
+        if not SEPARATOR_TEXT[c] then
+            run = 0
+        elseif out == 0 then
+            keep = false
+        elseif run == 0 then
+            run = 1
+        elseif c == SPACE then
+            keep = false
+        elseif code[out] == SPACE then
+            out = out - 1
+        elseif code[out] == c then
+            keep, repeated = false, true
+        elseif chatMode then
+            run = run + 1
+        else
+            keep = false
+        end
+        if keep then
+            out = out + 1
+            code[out], head[out], tail[out] = c, head[i], tail[i]
+        end
+    end
+    if run > 0 then
+        local stop = out
+        out = out - run
+        for i = out + 1, chatMode and stop or 0 do
+            if TAIL_KEEP[code[i]] then
+                out = out + 1
+                code[out], head[out], tail[out] = code[i], head[i], tail[i]
+            end
+        end
+    end
+    size = out
+    return repeated
+end
+
+local function Remove(at, count)
+    for i = at, size - count do
+        local k = i + count
+        code[i], head[i], tail[i] = code[k], head[k], tail[k]
+    end
+    size = size - count
+end
+
+local function SameBlock(a, b, len)
+    for k = 0, len - 1 do
+        if code[a + k] ~= code[b + k] then return false end
+    end
+    return true
+end
+
+-- Normal chat only collapses a repeated block that has a Chinese character or
+-- a link in it, or at least 8 ASCII characters, so "ok ok" / "no no" is safe.
+local function WorthCollapsing(at, len)
+    local ascii = 0
+    for i = at, at + len - 1 do
+        local c = code[i]
+        if not SEPARATOR_TEXT[c] then
+            if c < 0 or c > 255 then return true end
+            ascii = ascii + 1
+        end
+    end
+    return ascii >= 8
+end
+
+-- Collapse back-to-back copies of a block of two or more characters between
+-- two positions ("良心附魔良心附魔" -> one). With `runs`, runs of a single
+-- character shrink as well:
+--   ads:   3+ identical characters -> one ("++++" -> "+"), ASCII letters keep
+--          two so "bufffffff" becomes "buff" instead of "buf".
+--   chat:  only 3+ decoration symbols and repeated links, so casual "哈哈哈" /
+--          "111" stay.
+-- "MM" / "好好" are left untouched. Returns how many entries were removed.
+local function CollapseRange(from, to, chatMode, runs)
+    local before, i = to, from
+    while i <= to do
+        local c = code[i]
+        if runs then
+            local run = 1
+            while i + run <= to and code[i + run] == c do run = run + 1 end
+            local keep = run
+            if c < 0 then
+                keep = 1
+            elseif run >= 3 and (not chatMode or RUN_SYMBOL[c]) then
+                local letter = (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+                keep = (letter and not chatMode) and 2 or 1
+            end
+            if keep < run then
+                Remove(i + 1, run - keep)
+                to = to - (run - keep)
             end
         end
 
-        local maxL = mathfloor((m - i + 1) / 2)
-        local matchL = nil
-        for L = 2, maxL do
-            local same = true
-            for k = 0, L - 1 do
-                if c[i + k] ~= c[i + L + k] then
-                    same = false
-                    break
-                end
-            end
-            if same and (not gentle or L >= 8 or BlockHasNonAscii(c, i, L)) then
-                matchL = L
+        local match
+        for len = 2, mathfloor((to - i + 1) / 2) do
+            if code[i + len] == c and SameBlock(i, i + len, len)
+                and (not chatMode or WorthCollapsing(i, len)) then
+                match = len
                 break
             end
         end
-        if matchL then
-            local copies = 1
-            while i + (copies + 1) * matchL - 1 <= m do
-                local same = true
-                for k = 0, matchL - 1 do
-                    if c[i + copies * matchL + k] ~= c[i + k] then
-                        same = false
-                        break
-                    end
-                end
-                if not same then break end
-                copies = copies + 1
+        if match then
+            local extra = 1
+            while i + (extra + 2) * match - 1 <= to
+                and SameBlock(i, i + (extra + 1) * match, match) do
+                extra = extra + 1
             end
-            for _ = 1, (copies - 1) * matchL do
-                tremove(c, i + matchL)
-            end
-            m = m - (copies - 1) * matchL
-            changed = true
+            Remove(i + match, extra * match)
+            to = to - extra * match
         else
             i = i + 1
         end
     end
-    return tconcat(c), changed
+    return before - to
 end
 
--- Flat tandem-repeat pass over the whole canonical line, including separators.
--- Needed when two copies are pasted together without punctuation at the
--- junction, e.g. "求大佬bufffffff，大佬发财 谢谢么么哒求大佬bufffffff，大佬发财 谢谢么么哒"
--- or "65法伤，价格美丽65法伤，价格美丽": the repeated unit spans commas and
--- spaces, so the segment-based pass alone cannot see the boundary.
--- Gentle (normal chat) mode only accepts a repeated block that contains a
--- non-ASCII content character (Chinese / link placeholder) or has at least 8
--- bytes of ASCII content, so "hellohello" / "ok ok" style chatter is safe.
-local function FlatBlockInfo(c, start, len)
-    local nonAscii, weight = false, 0
-    for k = 0, len - 1 do
-        local ch = c[start + k]
-        if not SEP_OUTPUT[ch] then
-            if IsLinkPlaceholder(ch) then
-                nonAscii = true
-                weight = weight + 8
-            elseif #ch >= 2 then
-                nonAscii = true
-                weight = weight + #ch
-            else
-                weight = weight + 1
-            end
+-- Pieces of text between separators: first / last entry, and the last
+-- separator that follows.
+local segHead, segTail, segStop = {}, {}, {}
+
+local function SameSegments(a, b, count)
+    for k = 0, count - 1 do
+        local first, other = segHead[a + k], segHead[b + k]
+        local len = segTail[a + k] - first
+        if segTail[b + k] - other ~= len or not SameBlock(first, other, len + 1) then
+            return false
         end
     end
-    return nonAscii, weight
+    return true
 end
 
-local function CollapseFlatRepeats(flat, gentle)
-    local c = utf8chars(flat)
-    local m, i = #c, 1
-    local changed = false
-    while i <= m do
-        local maxL = mathfloor((m - i + 1) / 2)
-        local matchL = nil
-        for L = 2, maxL do
-            local same = true
-            for k = 0, L - 1 do
-                if c[i + k] ~= c[i + L + k] then
-                    same = false
-                    break
-                end
-            end
-            if same then
-                if not gentle then
-                    matchL = L
-                    break
-                end
-                local nonAscii, weight = FlatBlockInfo(c, i, L)
-                if nonAscii or weight >= 8 then
-                    matchL = L
-                    break
-                end
+-- Byte weight of a block of segments. A link counts as 8 bytes so a single
+-- clickable link repeated across separators ("[任务]，[任务]") is collapsed
+-- while a single Chinese character ("好，好") is not.
+local function SegmentWeight(first, count)
+    local bytes = 0
+    for s = first, first + count - 1 do
+        for i = segHead[s], segTail[s] do
+            bytes = bytes + (code[i] < 0 and 8 or tail[i] - head[i] + 1)
+        end
+    end
+    return bytes
+end
+
+-- Remove adjacent repeated blocks of whole segments, whatever separates them:
+-- "良心附魔，良心附魔，价格美丽" -> "良心附魔，价格美丽"
+-- "A，B，A，B，C" -> "A，B，C"
+-- In normal chat a repeated block must weigh at least 4 bytes, so casual
+-- "A B A B" / "no no" / "OK OK" stay intact.
+local function CollapseSegments(chatMode)
+    local count, i = 0, 1
+    while i <= size do
+        count = count + 1
+        segHead[count] = i
+        while i < size and not SEPARATOR_TEXT[code[i + 1]] do i = i + 1 end
+        segTail[count] = i
+        while i < size and SEPARATOR_TEXT[code[i + 1]] do i = i + 1 end
+        segStop[count] = i
+        i = i + 1
+    end
+    local total, closing = count, segTail[count] + 1
+
+    i = 1
+    while i <= count do
+        local match
+        for len = 1, mathfloor((count - i + 1) / 2) do
+            if SameSegments(i, i + len, len)
+                and (not chatMode or SegmentWeight(i, len) >= 4) then
+                match = len
+                break
             end
         end
-        if matchL then
-            local L = matchL
-            local copies = 1
-            while i + (copies + 1) * L - 1 <= m do
-                local same = true
-                for k = 0, L - 1 do
-                    if c[i + copies * L + k] ~= c[i + k] then
-                        same = false
-                        break
-                    end
+        if match then
+            local copy = i + match
+            while copy + match - 1 <= count and SameSegments(i, copy, match) do
+                for s = copy, count - match do
+                    local k = s + match
+                    segHead[s], segTail[s], segStop[s] = segHead[k], segTail[k], segStop[k]
                 end
-                if not same then break end
-                copies = copies + 1
-            end
-            if copies > 1 then
-                for _ = 1, (copies - 1) * L do tremove(c, i + L) end
-                m = m - (copies - 1) * L
-                changed = true
-            else
-                i = i + 1
+                count = count - match
             end
         else
             i = i + 1
         end
     end
-    return tconcat(c), changed
+    if count == total then return false end
+
+    local out = 0
+    for s = 1, count do
+        for k = segHead[s], s < count and segStop[s] or segTail[s] do
+            out = out + 1
+            code[out], head[out], tail[out] = code[k], head[k], tail[k]
+        end
+    end
+    for k = closing, size do
+        out = out + 1
+        code[out], head[out], tail[out] = code[k], head[k], tail[k]
+    end
+    size = out
+    return true
 end
 
-local function CollapseAll(segments, seps, gentle)
-    local removed = false
+-- Clean a message into the arrays above. Returns whether it has any text at
+-- all, and whether something repetitive was collapsed.
+local function Clean(msg, chatMode)
+    Load(msg, chatMode)
+    local changed = MergeSeparators(chatMode)
+    if size == 0 then return false, false end
+
+    -- Whole-line repeats including separators first. This catches two copies
+    -- pasted together without punctuation at the junction, e.g.
+    -- "65法伤，价格美丽65法伤，价格美丽".
+    if CollapseRange(1, size, chatMode, false) > 0 then
+        changed = true
+        MergeSeparators(chatMode)
+    end
+
     for _ = 1, 5 do
-        local changed = CollapseSegments(segments, seps, gentle)
-        if changed then removed = true end
-        for i = 1, #segments do
-            local newSeg, ch = CollapseCharsInSegment(segments[i], gentle)
-            if ch then
-                segments[i] = newSeg
-                changed = true
-                removed = true
+        local again = CollapseSegments(chatMode)
+        local i = 1
+        while i <= size do
+            local stop = i
+            if not SEPARATOR_TEXT[code[i]] then
+                while stop < size and not SEPARATOR_TEXT[code[stop + 1]] do stop = stop + 1 end
+                local removed = CollapseRange(i, stop, chatMode, true)
+                if removed > 0 then
+                    again = true
+                    stop = stop - removed
+                end
+            end
+            i = stop + 1
+        end
+        if not again then break end
+        changed = true
+    end
+    return true, changed
+end
+
+local piece = {}
+
+-- Join the entries again. Neighbouring bytes are copied in one go, so an
+-- unchanged message comes back as the very same string.
+local function BuildText(skip)
+    local n, i = 0, 1
+    while i <= size do
+        local c, from, to = code[i], head[i], tail[i]
+        i = i + 1
+        if not (skip and skip[c]) then
+            n = n + 1
+            if from == 0 then
+                piece[n] = SEPARATOR_TEXT[c]
+            else
+                while i <= size and head[i] == to + 1 and not (skip and skip[code[i]]) do
+                    to = tail[i]
+                    i = i + 1
+                end
+                piece[n] = strsub(source, from, to)
             end
         end
-        if not changed then break end
     end
-    return removed
+    return tconcat(piece, "", 1, n)
 end
 
-local function RebuildSegments(segments, seps, tail)
-    local out = {}
-    for i = 1, #segments do
-        out[#out + 1] = segments[i]
-        if i < #segments and seps[i] then
-            out[#out + 1] = seps[i]
-        end
-    end
-    if tail and tail ~= "" then out[#out + 1] = tail end
-    return tconcat(out)
+local function DropSkipped(ch)
+    if KEY_SKIP[Pack(ch)] then return "" end
 end
 
--- Forward declaration: the key builder is defined below the cleaners.
-local KeyFromNormalized
-
--- Shared implementation.
--- @return display, simplified, hadContent
-local function NormalizeInternal(msg, chatMode)
-    if type(msg) ~= "string" or msg == "" then
-        return msg or "", false, false
-    end
-    local linksRaw
-    local source = msg
-    if chatMode then
-        -- Normal chat keeps clickable quest/item/player links intact.
-        source, linksRaw = ProtectLinks(msg)
-    end
-    local segments, seps, tail, repeatedSep = Tokenize(source, chatMode)
-    if #segments == 0 then
-        return trimAscii(msg), false, false
-    end
-
-    -- First collapse whole-line tandem repeats (including separators), which
-    -- also catches two copy-pasted copies with no punctuation between them.
-    local flatRemoved = false
-    local flat = RebuildSegments(segments, seps, tail)
-    local newFlat, flatChanged = CollapseFlatRepeats(flat, chatMode)
-    if flatChanged then
-        flatRemoved = true
-        local repeatedSep2
-        segments, seps, tail, repeatedSep2 = Tokenize(newFlat, chatMode)
-        repeatedSep = repeatedSep or repeatedSep2
-        if #segments == 0 then
-            return trimAscii(msg), false, false
-        end
-    end
-
-    local removed = CollapseAll(segments, seps, chatMode)
-    local display = RebuildSegments(segments, seps, tail)
-    if chatMode and linksRaw and #linksRaw > 0 then
-        display = RestoreLinks(display, linksRaw)
-    end
-    return display, (repeatedSep or flatRemoved or removed), true
+-- Canonical comparison key of the message in the arrays: ignores spacing,
+-- icons, punctuation, ASCII case and repeated blocks, so icon variants of the
+-- same ad share one key. A line made only of icons is compared by its source.
+local function BuildKey(hasText)
+    if hasText then return asciiLower(BuildText(KEY_SKIP)) end
+    return asciiLower((strgsub(source, "[^\128-\191][\128-\191]*", DropSkipped)))
 end
 
 --- Produce the cleaned display text for the advertisement tab.
@@ -1207,16 +1020,30 @@ end
 -- "|T...|t良心附魔|T...|t附魔武器-十字军16G,..." -> "良心附魔，附魔武器-十字军16G，..."
 -- "65法伤65法伤，要的MM" -> "65法伤，要的MM"
 function Core.Normalize(msg)
-    local display = NormalizeInternal(msg, false)
-    return display
+    if type(msg) ~= "string" then return msg end
+    return Clean(msg, false) and BuildText() or trimAscii(msg)
 end
 
 --- Gentle cleaner for ordinary chat: collapses repeated blocks and identical
 -- punctuation runs, preserves distinct punctuation ("？！") and a trailing
 -- "！/？/。/~", and never flattens casual "哈哈哈" / "111".
 function Core.NormalizeChat(msg)
-    local display = NormalizeInternal(msg, true)
-    return display
+    if type(msg) ~= "string" then return msg end
+    return Clean(msg, true) and BuildText() or trimAscii(msg)
+end
+
+function Core.MakeKey(msg)
+    if type(msg) ~= "string" then return "" end
+    return BuildKey(Clean(msg, false))
+end
+
+--- Ad-tab cleaner: display text and dedupe key in one call.
+-- @return display, key, changed
+function Core.CleanMessage(msg)
+    if type(msg) ~= "string" then return msg, "", false end
+    local hasText = Clean(msg, false)
+    local display = hasText and BuildText() or trimAscii(msg)
+    return display, BuildKey(hasText), display ~= msg
 end
 
 --- Normal-chat cleaner used by the filter.
@@ -1225,57 +1052,12 @@ function Core.CleanChatMessage(msg)
     if type(msg) ~= "string" then return msg, "", false end
     -- The dedupe key always comes from the ad-mode normalizer so it is
     -- identical to Core.MakeKey(msg) and does not depend on clean options.
-    local key = KeyFromNormalized(NormalizeInternal(msg, false))
-    local display, simplified, hadContent = NormalizeInternal(msg, true)
-    if hadContent and simplified then
-        return display, key, true
-    end
+    local key = Core.MakeKey(msg)
+    local hasText, simplified = Clean(msg, true)
+    if hasText and simplified then return BuildText(), key, true end
     -- Formatting-only differences (e.g. ASCII comma, spaces around punctuation)
     -- do not justify rewriting an ordinary message: keep the original intact.
     return msg, key, false
-end
-
-local KEY_STRIP_UNICODE = {
-    ["，"] = true, ["。"] = true, ["、"] = true, ["；"] = true, ["："] = true,
-    ["！"] = true, ["？"] = true, ["（"] = true, ["）"] = true, ["【"] = true,
-    ["】"] = true, ["《"] = true, ["》"] = true, ["“"] = true, ["”"] = true,
-    ["‘"] = true, ["’"] = true, ["·"] = true, ["～"] = true, ["—"] = true,
-    ["…"] = true, ["￥"] = true, ["％"] = true, ["＋"] = true, ["＝"] = true,
-    ["「"] = true, ["」"] = true, ["『"] = true, ["』"] = true, ["〈"] = true,
-    ["〉"] = true, ["　"] = true, ["•"] = true, ["●"] = true, ["■"] = true,
-    ["◆"] = true, ["★"] = true, ["☆"] = true, ["~"] = true, ["|"] = true,
-}
-
-KeyFromNormalized = function(norm)
-    local chars = utf8chars(asciiLower(norm))
-    local out = {}
-    for i = 1, #chars do
-        local ch = chars[i]
-        if not KEY_STRIP_UNICODE[ch] then
-            if #ch == 1 then
-                if not strfind(ch, "[%s%p]") then out[#out + 1] = ch end
-            else
-                out[#out + 1] = ch
-            end
-        end
-    end
-    return tconcat(out)
-end
-
---- Canonical comparison key: ignores spacing, icons, punctuation, ASCII case
--- and repeated blocks, so icon variants of the same ad share one key.
-function Core.MakeKey(msg)
-    if type(msg) ~= "string" then return "" end
-    return KeyFromNormalized(Core.Normalize(msg))
-end
-
---- Normalize + dedupe key in one call.
--- @return display, key, changed
-function Core.CleanMessage(msg)
-    if type(msg) ~= "string" then return msg, "", false end
-    local display = Core.Normalize(msg)
-    local key = KeyFromNormalized(display)
-    return display, key, display ~= msg
 end
 
 return Core

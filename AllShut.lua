@@ -32,9 +32,8 @@ local DEFAULTS = {
     buffRequest = true,
     includeSay = true,
     hideBubbles = true,
-    -- Only intercept say/yell bubbles while in a main city (where ad bubbles
-    -- spam happens and the cost matters); outside cities the bubble scanner
-    -- stays idle. Can be switched off to suppress bubbles everywhere.
+    -- Ad bubbles are a main city problem; elsewhere bubbles are left alone
+    -- unless this is switched off.
     cityOnlyBubbles = true,
     dedupe = true,
     dedupeMinutes = 10,
@@ -52,10 +51,13 @@ local FILTER_EVENTS = {
     "CHAT_MSG_CHANNEL",
     "CHAT_MSG_YELL",
     "CHAT_MSG_SAY",
-    -- Some client builds bundle /emote and text emotes into the SAY message
-    -- group. Keep them out of the ad tab while leaving normal tabs untouched.
+    -- Never ads, but they can reach the ad tab: some client builds bundle
+    -- emotes into the SAY message group, and community chat that was added to a
+    -- chat window is one of the channels the tab subscribes to. They are kept
+    -- out of the tab; normal windows stay untouched.
     "CHAT_MSG_EMOTE",
     "CHAT_MSG_TEXT_EMOTE",
+    "CHAT_MSG_COMMUNITIES_CHANNEL",
 }
 
 local issecretvalue = _G.issecretvalue
@@ -71,26 +73,26 @@ local dbReady = false
 local extraList = {}
 local adFrame, adFrameID = nil, nil
 local adCacheDirty = true
+local chatLocked = false          -- chat text is kept from add-ons right now
+local mutedTab = nil              -- the tab while it does not listen because of that
 local filtersRegistered = false
 local optionsFrame = nil
-local refreshingOptions = false
+local RefreshStats                -- defined with the options panel
 local lastFilterError = nil
 
 local sessionStats = { moved = 0, deduped = 0, normalDeduped = 0, simplified = 0 }
-local seen = {}        -- ad tab: [senderKey] = { { key = canonicalKey, t = time() }, ... }
-local seenCount = 0
-local normalSeen = {}  -- ordinary chat: same shape, short 60s window
-local normalSeenCount = 0
-local normalDispatch = { sig = nil, tick = -10, hide = false, replacement = nil }
 
 -------------------------------------------------------------------------------
 -- Small utilities
 -------------------------------------------------------------------------------
 
+-- Restricted content hands out "secret" strings that raise when compared.
+local function IsPlainString(value)
+    return type(value) == "string" and not (issecretvalue and issecretvalue(value))
+end
+
 local function TrimTabName(raw)
-    if type(raw) ~= "string" or (issecretvalue and issecretvalue(raw)) then
-        return ""
-    end
+    if not IsPlainString(raw) then return "" end
     local name = strtrim(raw)
     name = name:gsub("%s+", " ")
     return name
@@ -162,6 +164,8 @@ local function InitDB()
     local tabName = TrimTabName(db.tabName)
     if tabName == "" or tabName:find("[%c|]") then tabName = DEFAULT_WINDOW_NAME end
     db.tabName = tabName
+    -- Bubble diagnostics that versions up to 1.7.0 kept in the saved file.
+    db.diagBubble, db.diagSweep, db.diagState, db.diagEmptySweeps = nil, nil, nil, nil
     extraList = Core.ParseKeywords(db.extraKeywords)
     dbReady = true
     return db
@@ -181,16 +185,13 @@ local function GetMaxWindows()
     return maxWins
 end
 
+-- Returns name, shown, docked (nothing when the window cannot be read).
 local function GetWindowInfo(id)
     local getter = _G.GetChatWindowInfo or _G.FCF_GetChatWindowInfo
     if type(getter) ~= "function" then return nil end
-    local ok, name, size, r, g, b, alpha, shown, locked, docked =
-        pcall(getter, id)
+    local ok, name, _, _, _, _, _, shown, _, docked = pcall(getter, id)
     if not ok then return nil end
-    return {
-        name = name, size = size, r = r, g = g, b = b, alpha = alpha,
-        shown = shown, locked = locked, docked = docked,
-    }
+    return name, shown, docked
 end
 
 local function IsWindowActive(id)
@@ -199,17 +200,15 @@ local function IsWindowActive(id)
         local ok, active = pcall(FCF_IsChatWindowIndexActive, id)
         if ok then return active and true or false end
     end
-    local info = GetWindowInfo(id)
-    if not info then return false end
-    if info.docked and info.docked ~= 0 then return true end
-    if info.shown and info.shown ~= 0 then return true end
+    local _, shown, docked = GetWindowInfo(id)
+    if docked and docked ~= 0 then return true end
+    if shown and shown ~= 0 then return true end
     return false
 end
 
-local function NormalizeWindowName(name)
-    if type(name) ~= "string" then return "" end
-    if issecretvalue and issecretvalue(name) then return "" end
-    return strtrim(name)
+local function GetWindowName(id)
+    local name = GetWindowInfo(id)
+    return IsPlainString(name) and strtrim(name) or ""
 end
 
 local function FindAdWindow()
@@ -220,8 +219,7 @@ local function FindAdWindow()
     for pass = 1, 2 do
         for id = 3, maxWins do
             if IsWindowActive(id) then
-                local info = GetWindowInfo(id)
-                local nm = info and NormalizeWindowName(info.name) or ""
+                local nm = GetWindowName(id)
                 local hit
                 if pass == 1 then
                     hit = (nm == target)
@@ -248,25 +246,22 @@ local function RenameAdWindow(frame, id, name)
     end
 end
 
--- Validate a user-entered tab name. Returns the cleaned name, or nil + an
--- explanation suitable for printing.
+-- Returns the cleaned name, or nil and what is wrong with it.
 local function ValidateTabName(raw, ignoreID)
     local name = TrimTabName(raw)
     if name == "" then
-        return nil, "标签名不能为空。"
+        return nil, "标签名不能为空，请输入一个名字。"
     end
     if name:find("[%c|]") then
         return nil, "标签名不能包含控制字符或 | 符号。"
     end
     if #name > MAX_TAB_NAME_BYTES then
-        return nil, "标签名太长（最多约 8 个汉字或 24 个英文字符）。"
+        return nil, "标签名太长（最多 8 个汉字或 24 个英文字符）。"
     end
     local maxWins = GetMaxWindows()
     for id = 1, maxWins do
         if id ~= ignoreID and IsWindowActive(id) then
-            local info = GetWindowInfo(id)
-            local nm = info and NormalizeWindowName(info.name) or ""
-            if nm ~= "" and nm == name then
+            if GetWindowName(id) == name then
                 return nil, "已经有名为「" .. name .. "」的聊天标签了，请换一个。"
             end
         end
@@ -274,32 +269,24 @@ local function ValidateTabName(raw, ignoreID)
     return name
 end
 
--- Store a (validated) tab name and rename the existing ad tab in place so its
--- message groups, channels and history stay intact. The optional edit box is
--- reset to the accepted / previous value.
-local function ApplyTabName(raw, editBox)
+-- Stores a new tab name and renames the existing tab in place, so its message
+-- groups, channels and history stay. Returns whether the name is in use now
+-- and what to tell the player (nothing when it was already the name).
+local function ApplyTabName(raw)
     local db = GetDB()
     local frame, id = adFrame, adFrameID
     if not (frame and id and IsWindowActive(id)) then
         frame, id = FindAdWindow()
     end
-    local valid, err = ValidateTabName(raw, id)
-    if not valid then
-        if editBox then editBox:SetText(db.tabName) end
-        Print("标签名未修改：" .. tostring(err))
-        return false
-    end
+    local name, problem = ValidateTabName(raw, id)
+    if not name then return false, problem end
     local old = db.tabName
-    db.tabName = valid
+    db.tabName = name
     if frame and id then
-        RenameAdWindow(frame, id, valid)
+        RenameAdWindow(frame, id, name)
         adFrame, adFrameID = frame, id
     end
-    if editBox then editBox:SetText(valid) end
-    if valid ~= old then
-        Print("标签页已改名为「" .. valid .. "」。")
-    end
-    return true
+    return true, name ~= old and ("标签页已改名为「" .. name .. "」。") or nil
 end
 
 -------------------------------------------------------------------------------
@@ -312,10 +299,7 @@ local function GetWindowGroups(id)
     local res = { pcall(GetChatWindowMessages, id) }
     if not res[1] then return groups end
     for i = 2, #res do
-        local g = res[i]
-        if type(g) == "string" and not (issecretvalue and issecretvalue(g)) then
-            groups[g] = true
-        end
+        if IsPlainString(res[i]) then groups[res[i]] = true end
     end
     return groups
 end
@@ -326,10 +310,7 @@ local function GetWindowChannels(id)
     local res = { pcall(GetChatWindowChannels, id) }
     if not res[1] then return channels end
     for i = 2, #res, 2 do
-        local name = res[i]
-        if type(name) == "string" and not (issecretvalue and issecretvalue(name)) then
-            channels[#channels + 1] = name
-        end
+        if IsPlainString(res[i]) then channels[#channels + 1] = res[i] end
     end
     return channels
 end
@@ -382,17 +363,17 @@ local function RemoveWindowChannel(frame, id, name)
 end
 
 local function FrameHasChannel(frame, name)
-    local lname = string.lower(name)
     local list = frame and frame.channelList
-    if type(list) == "table" then
-        for _, value in pairs(list) do
-            if type(value) == "string"
-                and not (issecretvalue and issecretvalue(value)) then
-                local lv = string.lower(value)
-                if lv == lname or lv:match("^%d+%.%s*(.+)$") == lname then
-                    return true
-                end
-            end
+    if type(list) ~= "table" then return false end
+    for _, value in pairs(list) do
+        if IsPlainString(value) and value == name then return true end
+    end
+    -- Custom channels may differ in case or carry their number ("5. 名字").
+    name = name:lower()
+    for _, value in pairs(list) do
+        if IsPlainString(value) then
+            value = value:lower()
+            if value == name or value:match("^%d+%.%s*(.+)$") == name then return true end
         end
     end
     return false
@@ -400,13 +381,14 @@ end
 
 -- Keep only SAY / YELL message groups (channel chat lines come from the
 -- window's channel list, not the CHANNEL group; that group is channel notices).
+local TAB_GROUPS = { SAY = true, YELL = true }
+
 local function ConfigureGroups(frame, id)
-    local allowed = { SAY = true, YELL = true }
     local groups = GetWindowGroups(id)
     for g in pairs(groups) do
-        if not allowed[g] then RemoveWindowGroup(frame, id, g) end
+        if not TAB_GROUPS[g] then RemoveWindowGroup(frame, id, g) end
     end
-    for g in pairs(allowed) do
+    for g in pairs(TAB_GROUPS) do
         if not groups[g] then AddWindowGroup(frame, id, g) end
     end
 end
@@ -424,9 +406,7 @@ local function SyncAdWindowChannels()
     local list = { GetChannelList() }
     for i = 1, #list, 3 do
         local name = list[i + 1]
-        if type(name) == "string" and name ~= ""
-            and not (issecretvalue and issecretvalue(name))
-            and not FrameHasChannel(frame, name) then
+        if IsPlainString(name) and name ~= "" and not FrameHasChannel(frame, name) then
             AddWindowChannel(frame, id, name)
         end
     end
@@ -443,19 +423,16 @@ local function StripAdWindow(frame, id)
 end
 
 local function EnsureDocked(frame, id)
-    local info = GetWindowInfo(id)
-    if not info then return end
-    if info.docked and info.docked ~= 0 then return end
+    local name, _, docked = GetWindowInfo(id)
+    if not name or (docked and docked ~= 0) then return end
 
     -- A floating window was created: dock it after the last existing tab.
     local maxDock = 1
     local maxWins = GetMaxWindows()
     for i = 1, maxWins do
         if i ~= id and IsWindowActive(i) then
-            local wi = GetWindowInfo(i)
-            if wi and wi.docked and wi.docked > maxDock then
-                maxDock = wi.docked
-            end
+            local _, _, index = GetWindowInfo(i)
+            if type(index) == "number" and index > maxDock then maxDock = index end
         end
     end
     if type(_G.SetChatWindowDocked) == "function" then
@@ -466,11 +443,55 @@ local function EnsureDocked(frame, id)
     end
 end
 
+local function GetAdWindow()
+    local db = GetDB()
+    if not db.enabled then return nil end
+    if adCacheDirty then
+        adFrame, adFrameID, adCacheDirty = nil, nil, false
+    end
+    if adFrame and adFrameID and IsWindowActive(adFrameID) then
+        return adFrame, adFrameID
+    end
+    -- Not cached (or invalidated by UPDATE_CHAT_WINDOWS): look up by name.
+    local frame, id = FindAdWindow()
+    if frame then
+        adFrame, adFrameID = frame, id
+        return frame, id
+    end
+    return nil
+end
+
+-- In instances and PvP matches the client keeps chat text from add-ons and
+-- skips their filters, so the tab would show every line of its channels. Until
+-- that is over the tab does not listen at all and everything stays in the
+-- other windows. Only the live events of the frame change, never the saved
+-- window settings.
+local function SetListening(frame, on)
+    local method = on and frame.RegisterEvent or frame.UnregisterEvent
+    pcall(method, frame, "CHAT_MSG_CHANNEL")
+    pcall(method, frame, "CHAT_MSG_COMMUNITIES_CHANNEL")
+    local groups = GetWindowGroups(frame:GetID())
+    for g in pairs(TAB_GROUPS) do
+        if groups[g] then
+            for _, event in pairs(ChatTypeGroup[g]) do pcall(method, frame, event) end
+        end
+    end
+end
+
+-- Called whenever the restriction or the tab has changed.
+local function UpdateListening()
+    local tab = chatLocked and GetAdWindow() or nil
+    if mutedTab and mutedTab ~= tab then SetListening(mutedTab, true) end
+    if tab then SetListening(tab, false) end
+    mutedTab = tab
+end
+
 local function ConfigureAdWindow(frame, id)
     if not frame or not id then return end
     EnsureDocked(frame, id)
     ConfigureGroups(frame, id)
     SyncAdWindowChannels()
+    UpdateListening()
 end
 
 local function CreateAdWindow()
@@ -505,11 +526,9 @@ local function CreateAdWindow()
         local fallback
         for i = 1, maxWins do
             if IsWindowActive(i) and not beforeActive[i] then
-                local info = GetWindowInfo(i)
-                local nm = info and NormalizeWindowName(info.name) or ""
                 local cf = _G["ChatFrame" .. i]
                 if cf then
-                    if nm == tabName then
+                    if GetWindowName(i) == tabName then
                         frame, id = cf, i
                         break
                     end
@@ -610,1291 +629,449 @@ local function EnsureAdWindow(allowCreate, quiet)
     return frame, id
 end
 
-local function GetAdWindow()
-    local db = GetDB()
-    if not db.enabled then return nil end
-    if adCacheDirty then
-        adFrame, adFrameID, adCacheDirty = nil, nil, false
-    end
-    if adFrame and adFrameID and IsWindowActive(adFrameID) then
-        return adFrame, adFrameID
-    end
-    -- Not cached (or invalidated by UPDATE_CHAT_WINDOWS): look up by name.
-    local frame, id = FindAdWindow()
-    if frame then
-        adFrame, adFrameID = frame, id
-        return frame, id
-    end
-    return nil
-end
-
 -------------------------------------------------------------------------------
--- Deduplication state
+-- Repeated shouts
 -------------------------------------------------------------------------------
+-- Lines shown recently, per sender, as one flat { text, time, text, time, ... }
+-- list. Senders whose lines have all expired are dropped once a minute while
+-- chat is coming in, so the tables only hold what can still be a repeat.
 
-local PREFIX_WINDOW = 120       -- seconds; catches cross-channel truncated copies
-local MAX_RECORDS_PER_SENDER = 10
-local MAX_SENDERS = 400
+local NORMAL_TTL = 60             -- seconds; repeated ordinary shouts reappear after this
+local NORMAL_MIN_KEY_BYTES = 15   -- ignore short chatter ("1111", "4=1", "来T", "谢谢")
+local PREFIX_WINDOW = 120         -- seconds; catches cross-channel truncated copies
+local MAX_LINES_PER_SENDER = 10
+local MAX_SENDERS = 1000
+local CLEANUP_INTERVAL = 60
 
-local function ClearDedupe()
-    seen = {}
-    seenCount = 0
-end
+local adHistory, chatHistory = {}, {}
+local nextCleanup = 0
+
+local function ClearDedupe() adHistory = {} end
+local function ClearNormalDedupe() chatHistory = {} end
 
 local function IsPrefixDuplicate(a, b)
     -- "披风" vs "披风5敏" style truncation/extension of the same copy-paste ad.
-    if not a or not b or a == b then return false end
-    local la, lb = #a, #b
-    if la < 16 or lb < 16 then return false end
     local shorter, longer = a, b
-    if la > lb then shorter, longer = b, a end
-    if #longer - #shorter > 12 then return false end
-    return string.sub(longer, 1, #shorter) == shorter
+    if #a > #b then shorter, longer = b, a end
+    return #shorter >= 16 and #longer - #shorter <= 12
+        and string.find(longer, shorter, 1, true) == 1
 end
 
-local function PruneSenderRecords(records, now, ttl)
-    local keep = {}
-    local maxAge = ttl
-    if PREFIX_WINDOW > maxAge then maxAge = PREFIX_WINDOW end
-    for i = 1, #records do
-        local rec = records[i]
-        if now - rec.t <= maxAge then
-            keep[#keep + 1] = rec
-        else
-            seenCount = seenCount - 1
-        end
-    end
-    if #keep > MAX_RECORDS_PER_SENDER then
-        local drop = #keep - MAX_RECORDS_PER_SENDER
-        for _ = 1, drop do
-            table.remove(keep, 1)
-            seenCount = seenCount - 1
-        end
-    end
-    return keep
-end
-
-local function IsDuplicateAd(senderKey, key, now, ttl)
-    if key == "" then return false end
-    local records = seen[senderKey]
-    if not records then return false end
-    local prefixWindow = ttl < PREFIX_WINDOW and ttl or PREFIX_WINDOW
-    for i = 1, #records do
-        local rec = records[i]
-        local age = now - rec.t
-        if rec.key == key and age < ttl then return true end
-        if age < prefixWindow and IsPrefixDuplicate(rec.key, key) then
-            return true
-        end
-    end
-    return false
-end
-
-local function RememberAd(senderKey, key, now, ttl)
-    if key == "" then return end
-    if seenCount > MAX_SENDERS * MAX_RECORDS_PER_SENDER then
-        -- Hard cap against pathological memory use; next ads simply reappear.
-        seen = {}
-        seenCount = 0
-    end
-    local records = seen[senderKey]
-    if not records then
-        records = {}
-        seen[senderKey] = records
-    end
-    records = PruneSenderRecords(records, now, ttl)
-    seen[senderKey] = records
-    records[#records + 1] = { key = key, t = now }
-    seenCount = seenCount + 1
-end
-
--------------------------------------------------------------------------------
--- Ordinary chat: short-window duplicate shouts + repeated-text clean-up
--------------------------------------------------------------------------------
-
-local NORMAL_DEDUPE_TTL = 60          -- seconds; repeated ordinary shouts reappear after this
-local NORMAL_MIN_KEY_BYTES = 15       -- ignore short chatter ("1111", "4=1", "来T", "谢谢")
-local NORMAL_MAX_RECORDS = 8
-local NORMAL_MAX_SENDERS = 400
-local NORMAL_DISPATCH_WINDOW = 0.05   -- all chat frames of one event share one decision
-
-local function ClearNormalDedupe()
-    normalSeen = {}
-    normalSeenCount = 0
-    normalDispatch.sig = nil
-    normalDispatch.tick = -10
-end
-
-local function ClearAllDedupe()
-    ClearDedupe()
-    ClearNormalDedupe()
-end
-
-local function IsDuplicateNormal(senderKey, key, now)
-    if #key < NORMAL_MIN_KEY_BYTES then return false end
-    local records = normalSeen[senderKey]
-    if not records then return false end
-    for i = 1, #records do
-        local rec = records[i]
-        if rec.key == key and now - rec.t < NORMAL_DEDUPE_TTL then
-            return true
-        end
-    end
-    return false
-end
-
-local function RememberNormal(senderKey, key, now)
-    if #key < NORMAL_MIN_KEY_BYTES then return end
-    if normalSeenCount > NORMAL_MAX_SENDERS * NORMAL_MAX_RECORDS then
-        normalSeen = {}
-        normalSeenCount = 0
-    end
-    local records = normalSeen[senderKey]
-    if not records then
-        records = {}
-        normalSeen[senderKey] = records
-    end
-    local keep = {}
-    for i = 1, #records do
-        local rec = records[i]
-        if now - rec.t < NORMAL_DEDUPE_TTL then
-            keep[#keep + 1] = rec
-        else
-            normalSeenCount = normalSeenCount - 1
-        end
-    end
-    if #keep >= NORMAL_MAX_RECORDS then
-        table.remove(keep, 1)
-        normalSeenCount = normalSeenCount - 1
-    end
-    keep[#keep + 1] = { key = key, t = now }
-    normalSeen[senderKey] = keep
-    normalSeenCount = normalSeenCount + 1
-end
-
-local function BuildNormalDecision(senderArg, msg)
-    local db = GetDB()
-    local sender = type(senderArg) == "string" and strtrim(senderArg):lower() or ""
-
-    local display, simplified = msg, false
-    local key
-    if db.normalClean then
-        local cleaned, cleanKey, didSimplify = Core.CleanChatMessage(msg)
-        key = cleanKey
-        if didSimplify and type(cleaned) == "string" and cleaned ~= "" then
-            display = cleaned
-            simplified = true
-        end
-    else
-        key = Core.MakeKey(msg)
-    end
-
-    local now = time()
-    local hide = false
-    if db.normalDedupe then
-        if IsDuplicateNormal(sender, key, now) then
-            hide = true
-            sessionStats.normalDeduped = sessionStats.normalDeduped + 1
-        else
-            RememberNormal(sender, key, now)
-        end
-    end
-
-    if not hide then
-        if simplified then sessionStats.simplified = sessionStats.simplified + 1 end
-        if display ~= msg then return false, display end
-    end
-    return hide, nil
-end
-
--- Filters run once per chat frame for the same incoming event. Cache the first
--- normal-frame decision for a few milliseconds so 综合 and Party show the same
--- cleaned text and suppress the same duplicates together.
-local function DecideNormal(senderArg, event, msg, lineID)
-    local tick = (type(_G.GetTime) == "function") and GetTime() or 0
-    local linePart = ""
-    if type(lineID) == "number" or (type(lineID) == "string"
-        and not (issecretvalue and issecretvalue(lineID))) then
-        linePart = tostring(lineID)
-    end
-    -- The optional lineID separates two different events carrying identical
-    -- text when they arrive within the same 50ms window.
-    local sig = event .. "\0" .. linePart .. "\0" .. tostring(senderArg) .. "\0" .. msg
-    if normalDispatch.sig == sig then
-        local age = tick - normalDispatch.tick
-        if age >= 0 and age < NORMAL_DISPATCH_WINDOW then
-            return normalDispatch.hide, normalDispatch.replacement
-        end
-    end
-    local hide, replacement = BuildNormalDecision(senderArg, msg)
-    normalDispatch.sig = sig
-    normalDispatch.tick = tick
-    normalDispatch.hide = hide
-    normalDispatch.replacement = replacement
-    return hide, replacement
-end
-
--------------------------------------------------------------------------------
--- Say / yell chat bubbles (open world only)
--------------------------------------------------------------------------------
--- The engine draws say/yell bubbles itself and does not consult chat-frame
--- filters, so a hidden advertisement still pops up over the player's head.
--- C_ChatBubbles.GetAllChatBubbles() exposes the outer bubble frames in the
--- open world; remove them:
---
---   * hide the outer frame (fires OnHide for skin add-ons that release their
---     custom bubble there);
---   * hide the balloon child frame(s) and blank alpha on the whole bubble
---     subtree (the engine re-shows its bubble frame while the message is
---     active, so hiding the outer alone was not enough in the live client);
---   * hide any skin overlay anchored to / carrying .outer = the bubble;
---   * hook the outer's OnShow so a re-shown ad bubble is suppressed again
---     within a frame, and a pooled frame recycled for an ordinary line gets
---     its visibility back;
---   * rescan twice a second as a lightweight fallback (late bubbles, bubbles
---     that existed before /reload), remembering hidden frames even after they
---     drop out of GetAllChatBubbles.
---
--- Performance notes (the earlier 10 Hz full scan measurably lowered FPS):
---   * the frame/FontString structure of a bubble frame is cached per frame
---     (the engine pool reuses the same outer + child pairing);
---   * Classify() results are cached per frame + text + option signature, so
---     an unchanged bubble is never re-classified on later sweeps;
---   * the UIParent overlay scan is cached per bubble and only performed on
---     first suppression and for a short window around it, with cached overlay
---     frames hidden cheaply on later passes;
---   * pcall uses shared helper functions instead of allocating a closure per
---     UIParent child.
-
-local BUBBLE_GUARD_WINDOW = 0.05
-local bubbleGuard = { sig = nil, tick = -10 }
-
--- outer frame -> { key, msg, frames } for bubbles currently suppressed.
--- Weak keys: the engine's frame pool is never kept alive by this table.
-local hiddenBubbles = setmetatable({}, { __mode = "k" })
-local bubbleHooksInstalled = setmetatable({}, { __mode = "k" })
-local bubbleCheckQueued = setmetatable({}, { __mode = "k" })
--- Caches (weak keys, one small entry per pooled bubble frame).
-local bubbleInfoCache = setmetatable({}, { __mode = "k" })
-local bubbleClassCache = setmetatable({}, { __mode = "k" })
-local bubbleKeyCache = setmetatable({}, { __mode = "k" })
-local bubbleOverlayCache = setmetatable({}, { __mode = "k" })
-
-local function NowSeconds()
-    return (type(_G.GetTime) == "function") and GetTime() or 0
-end
-
-local function GetFrameOuter(frame)
-    return frame.outer
-end
-
-local function GetChildrenList(parent)
-    return { parent:GetChildren() }
-end
-
-local function GetRegionsList(frame)
-    return { frame:GetRegions() }
-end
-
-local function GetStringField(frame)
-    return frame.String
-end
-
-local function UIParentChildren()
-    return { UIParent:GetChildren() }
-end
-
-local function BubbleTextKey(text)
-    if type(text) ~= "string" then return nil end
-    if issecretvalue and issecretvalue(text) then return nil end
-    local ok, plain = pcall(Core.StripMarkup, text)
-    if not ok or type(plain) ~= "string" then return nil end
-    plain = strtrim(plain)
-    plain = plain:gsub("%s+", " ")
-    return plain
-end
-
-local function IsFontString(region)
-    if region == nil or type(region.GetText) ~= "function" then return false end
-    if type(region.GetObjectType) == "function" then
-        local ok, objType = pcall(region.GetObjectType, region)
-        if ok and objType ~= nil then return objType == "FontString" end
-    end
-    return true
-end
-
-local function IsBubbleForbidden(frame)
-    if not frame then return true end
-    if type(frame.IsForbidden) == "function" then
-        local ok, value = pcall(frame.IsForbidden, frame)
-        if not ok then return true end
-        return value and true or false
-    end
-    return false
-end
-
--- Gather the bubble frame and all descendants (bounded depth/count). Live
--- 12.x puts the balloon + FontString on the first child; skin layouts or a
--- future bubble template may nest deeper, so do not assume a single child.
-local function CollectBubbleFrames(bubble)
-    local frames, seen = { bubble }, { [bubble] = true }
-    local function addChildren(parent, depth)
-        if depth > 3 or #frames >= 24 or type(parent.GetChildren) ~= "function" then
-            return
-        end
-        local ok, kids = pcall(GetChildrenList, parent)
-        if not ok or type(kids) ~= "table" then return end
-        for i = 1, #kids do
-            local child = kids[i]
-            if child and not seen[child] and #frames < 24 then
-                seen[child] = true
-                frames[#frames + 1] = child
-                addChildren(child, depth + 1)
-            end
-        end
-    end
-    addChildren(bubble, 1)
-    return frames
-end
-
--- FontStrings from one frame half: the template's `String` parentKey first
--- (same lookup EllesmereUI uses), then every FontString returned by
--- GetRegions(). Every access is guarded because forbidden frames raise on
--- any index in instances / raids.
-local function CollectFontStringsFromFrame(frame, found, seen)
-    if not frame then return end
-    local okString, str = pcall(GetStringField, frame)
-    if okString and str and not seen[str] and IsFontString(str) then
-        seen[str] = true
-        found[#found + 1] = str
-    end
-    if type(frame.GetRegions) == "function" then
-        local okRegions, regions = pcall(GetRegionsList, frame)
-        if okRegions and type(regions) == "table" then
-            for i = 1, #regions do
-                local region = regions[i]
-                if region and not seen[region] and IsFontString(region) then
-                    seen[region] = true
-                    found[#found + 1] = region
-                end
-            end
-        end
-    end
-end
-
--- Resolve and cache a bubble's frame tree + FontStrings. The outer/child
--- pairing of a pooled engine frame is fixed for its lifetime; only cache once
--- a text region was actually found so a frame observed mid-construction is
--- retried on the next pass.
-local function GetBubbleInfo(bubble)
-    local info = bubbleInfoCache[bubble]
-    if info then return info end
-    local frames = CollectBubbleFrames(bubble)
-    local texts, seen = {}, {}
-    for i = 1, #frames do
-        CollectFontStringsFromFrame(frames[i], texts, seen)
-    end
-    info = { frames = frames, texts = texts, fontCount = #texts }
-    if info.fontCount > 0 then
-        bubbleInfoCache[bubble] = info
-    end
-    return info
-end
-
--- Skin add-ons (e.g. EllesmereUI Chat Bubbles) draw their own bubble frame on
--- UIParent, anchored to the Blizzard bubble's child and carrying .outer = bubble.
--- If our outer:Hide() lands before the skin finishes claiming, the add-on may
--- still draw its overlay on the already-hidden engine bubble; hiding the outer
--- again then does not fire OnHide. Find and hide those overlays directly too.
--- GetFrameOuter is a shared helper so pcall does not allocate a fresh closure
--- for every UIParent child on every scan.
-local function IsOverlayOfBubble(frame, bubble, frameSet)
-    if not frame or frameSet[frame] then return false end
-    local okOuter, outerRef = pcall(GetFrameOuter, frame)
-    if okOuter and outerRef == bubble then return true end
-    if type(frame.GetPoint) == "function" then
-        local okPoint, _, relativeTo = pcall(frame.GetPoint, frame, 1)
-        if okPoint and relativeTo and frameSet[relativeTo] then
-            return true
-        end
-    end
-    return false
-end
-
--- One-off full UIParent scan; used only when there is no cached overlay list.
-local function EachBubbleOverlay(bubble, frames, action)
-    if type(UIParent) ~= "table" or type(UIParent.GetChildren) ~= "function" then
-        return
-    end
-    local okKids, kids = pcall(UIParentChildren)
-    if not okKids or type(kids) ~= "table" then return end
-    local frameSet = { [bubble] = true }
-    if frames then
-        for i = 1, #frames do frameSet[frames[i]] = true end
-    end
-    for i = 1, #kids do
-        local frame = kids[i]
-        if frame and not IsBubbleForbidden(frame)
-            and IsOverlayOfBubble(frame, bubble, frameSet) then
-            action(frame)
-        end
-    end
-end
-
-local OVERLAY_SCAN_WINDOW = 2.5   -- keep rescanning for late overlays this long
-local OVERLAY_RESCAN_INTERVAL = 0.4
-local MAX_CACHED_OVERLAYS = 12
-
-local function HideOverlayFrame(frame)
-    if not frame then return end
-    local okShown, shown = pcall(frame.IsShown, frame)
-    if okShown and shown then pcall(frame.Hide, frame) end
-end
-
--- Hide skin overlays for a bubble. The first call scans UIParent and caches
--- matching overlay frames; further calls within a short window rescan at most
--- every 0.4s (the skin may claim a frame a little late), and after that only
--- cheaply hide the cached frames if they became visible again.
-local function HideBubbleOverlays(bubble, frames)
-    local now = NowSeconds()
-    local cache = bubbleOverlayCache[bubble]
-    local doScan = false
-    if not cache then
-        cache = { list = {}, count = 0, seen = {}, first = now, lastScan = -1 }
-        bubbleOverlayCache[bubble] = cache
-        doScan = true
-    elseif now - cache.first <= OVERLAY_SCAN_WINDOW
-        and (now - cache.lastScan) >= OVERLAY_RESCAN_INTERVAL then
-        doScan = true
-    end
-    if doScan then
-        cache.lastScan = now
-        if type(UIParent) == "table" and type(UIParent.GetChildren) == "function" then
-            local okKids, kids = pcall(UIParentChildren)
-            if okKids and type(kids) == "table" then
-                local frameSet = { [bubble] = true }
-                if frames then
-                    for i = 1, #frames do frameSet[frames[i]] = true end
-                end
-                local list = cache.list
-                for i = 1, #kids do
-                    local frame = kids[i]
-                    if frame and not frameSet[frame]
-                        and IsOverlayOfBubble(frame, bubble, frameSet) then
-                        if not cache.seen[frame] then
-                            cache.seen[frame] = true
-                            if cache.count < MAX_CACHED_OVERLAYS then
-                                cache.count = cache.count + 1
-                                list[cache.count] = frame
-                            end
-                        end
-                        HideOverlayFrame(frame)
-                    end
-                end
-            end
-        end
-    end
-    local list, count = cache.list, cache.count
-    for i = 1, count do
-        HideOverlayFrame(list[i])
-    end
-end
-
-local function HasShownBubbleOverlay(bubble, frames)
-    local cache = bubbleOverlayCache[bubble]
-    if cache then
-        local list, count = cache.list, cache.count
-        for i = 1, count do
-            local frame = list[i]
-            if frame and not IsBubbleForbidden(frame) then
-                local okShown, shown = pcall(frame.IsShown, frame)
-                if okShown and shown then return true end
-            end
-        end
+-- True when this sender's line was already shown within ttl seconds. If not,
+-- it is remembered.
+local function IsRepeat(history, sender, key, now, ttl, matchPrefix)
+    local lines = history[sender]
+    if not lines then
+        history[sender] = { key, now }
         return false
     end
-    local found = false
-    EachBubbleOverlay(bubble, frames, function(frame)
-        local okShown, shown = pcall(frame.IsShown, frame)
-        if okShown and shown then found = true end
-    end)
-    return found
+    local count = #lines
+    for i = 1, count, 2 do
+        local age = now - lines[i + 1]
+        if age < ttl and (lines[i] == key
+            or (matchPrefix and age < PREFIX_WINDOW and IsPrefixDuplicate(lines[i], key))) then
+            return true
+        end
+    end
+    local kept = 0
+    for i = 1, count, 2 do
+        if now - lines[i + 1] < ttl and count - i < 2 * (MAX_LINES_PER_SENDER - 1) then
+            lines[kept + 1], lines[kept + 2] = lines[i], lines[i + 1]
+            kept = kept + 2
+        end
+    end
+    lines[kept + 1], lines[kept + 2] = key, now
+    for i = count, kept + 3, -1 do lines[i] = nil end
+    return false
 end
 
-local BubbleShownKey
+local function DropExpired(history, now, ttl)
+    local senders = 0
+    for sender, lines in pairs(history) do
+        if now - lines[#lines] >= ttl then
+            history[sender] = nil
+        else
+            senders = senders + 1
+        end
+    end
+    -- Hard cap against pathological memory use; lines simply reappear once.
+    return senders > MAX_SENDERS and {} or history
+end
 
--- Returns matched, frames. A bubble whose FontString lost colour / hyperlink
--- markup still matches by its visible text key (cached per bubble + text).
-local function BubbleHasMatchingText(bubble, msg, key)
-    local info = GetBubbleInfo(bubble)
-    local texts, frames = info.texts, info.frames
-    for i = 1, #texts do
-        local okText, shown = pcall(texts[i].GetText, texts[i])
-        if okText and type(shown) == "string"
-            and not (issecretvalue and issecretvalue(shown)) then
-            if shown == msg then return true, frames end
-            if key then
-                local shownKey = BubbleShownKey(bubble, shown)
-                if shownKey ~= nil and shownKey == key then
-                    return true, frames
-                end
+local function CleanUpHistory(now)
+    if now < nextCleanup then return end
+    nextCleanup = now + CLEANUP_INTERVAL
+    adHistory = DropExpired(adHistory, now, GetDB().dedupeMinutes * 60)
+    chatHistory = DropExpired(chatHistory, now, NORMAL_TTL)
+end
+
+-------------------------------------------------------------------------------
+-- Recognition
+-------------------------------------------------------------------------------
+
+-- Both tables are filled again for every call instead of being recreated.
+local classifyOptions, verdict = {}, {}
+
+local function ClassifyText(text)
+    local db = GetDB()
+    classifyOptions.enchant = db.enchant
+    classifyOptions.water = db.water
+    classifyOptions.lock = db.lock
+    classifyOptions.buffRequest = db.buffRequest
+    classifyOptions.extraList = extraList
+    return Core.Classify(text, classifyOptions, verdict)
+end
+
+-------------------------------------------------------------------------------
+-- Say / yell chat bubbles
+-------------------------------------------------------------------------------
+-- The engine draws bubbles itself and never asks the chat filters, so the
+-- bubble of a hidden line has to be blanked separately. A bubble is an outer
+-- frame (position) with one child (balloon + text). The frames come from a
+-- small pool the engine reuses, and they are forbidden inside instances, where
+-- they are left alone.
+--
+-- Nothing runs while there is nothing to hide: a hidden line, or a known
+-- bubble being shown, wakes bubbleFrame. It looks at the bubbles during the
+-- next frames and a few times within 1.5 seconds (the engine builds a bubble
+-- slightly after the chat event), then goes back to sleep.
+
+-- Main cities / hubs where bubbles are hidden while cityOnlyBubbles is on
+-- (default). Names cover zhCN + enUS clients; a zone name that contains one of
+-- them counts too (e.g. "达拉然（晶歌森林）").
+local MAIN_CITIES = {
+    "暴风城", "铁炉堡", "达纳苏斯", "埃索达", "奥格瑞玛", "幽暗城", "雷霆崖",
+    "银月城", "沙塔斯", "达拉然", "伯拉勒斯", "达萨罗", "祖达萨", "奥利波斯",
+    "瓦德拉肯", "多恩诺嘉尔",
+    "stormwind", "ironforge", "darnassus", "exodar", "orgrimmar", "undercity",
+    "thunder bluff", "silvermoon", "shattrath", "dalaran", "boralus",
+    "dazar'alor", "zuldazar", "oribos", "valdrakken", "dornogal",
+}
+
+local lastZone, lastZoneIsCity = nil, false
+
+local function IsInMainCity()
+    local zone = GetZoneText()
+    if not IsPlainString(zone) then return false end
+    if zone ~= lastZone then
+        lastZone, lastZoneIsCity = zone, false
+        local name = zone:lower()
+        for i = 1, #MAIN_CITIES do
+            if name:find(MAIN_CITIES[i], 1, true) then
+                lastZoneIsCity = true
+                break
             end
         end
     end
-    return false, frames
-end
-
-local function BubbleVisibleText(bubble, info)
-    info = info or GetBubbleInfo(bubble)
-    local texts, frames = info.texts, info.frames
-    for i = 1, #texts do
-        local okText, shown = pcall(texts[i].GetText, texts[i])
-        if okText and type(shown) == "string" and shown ~= ""
-            and not (issecretvalue and issecretvalue(shown)) then
-            return shown, frames, #texts
-        end
-    end
-    return nil, frames, #texts
-end
-
-BubbleShownKey = function(bubble, shown)
-    local entry = bubbleKeyCache[bubble]
-    if entry and entry.text == shown then return entry.key end
-    local key = BubbleTextKey(shown)
-    bubbleKeyCache[bubble] = { text = shown, key = key }
-    return key
-end
-
-local function BubbleClassifySig(db)
-    return (db.enchant and "1" or "0") .. (db.water and "1" or "0")
-        .. (db.lock and "1" or "0") .. (db.buffRequest and "1" or "0")
-        .. "\1" .. (db.extraKeywords or "")
-end
-
--- Cached Classify(): unchanged bubble text with the same option switches is
--- never reclassified on later sweeps / OnShow checks.
-local function BubbleClassifyCached(bubble, shown)
-    if type(shown) ~= "string" or shown == "" then return false, nil end
-    local db = GetDB()
-    local sig = BubbleClassifySig(db)
-    local entry = bubbleClassCache[bubble]
-    if entry and entry.text == shown and entry.sig == sig then
-        return entry.ad, entry.info
-    end
-    local ok, info = pcall(Core.Classify, shown, {
-        enchant = db.enchant,
-        water = db.water,
-        lock = db.lock,
-        buffRequest = db.buffRequest,
-        extraList = extraList,
-    })
-    if not ok then info = nil end
-    local ad = info and info.ad and true or false
-    bubbleClassCache[bubble] = { text = shown, sig = sig, ad = ad, info = info }
-    return ad, info
-end
-
--- Main cities / hubs where say/yell bubble spam is intercepted when
--- cityOnlyBubbles is enabled (default). Names cover zhCN + enUS clients; the
--- lookup also accepts a zone name containing one of these capital names
--- (e.g. a localized zone suffix).
-local MAIN_CITY_ZONES = {
-    ["暴风城"] = true, ["铁炉堡"] = true, ["达纳苏斯"] = true, ["埃索达"] = true,
-    ["奥格瑞玛"] = true, ["幽暗城"] = true, ["雷霆崖"] = true, ["银月城"] = true,
-    ["沙塔斯城"] = true, ["沙塔斯"] = true, ["达拉然"] = true,
-    ["伯拉勒斯"] = true, ["达萨罗"] = true, ["祖达萨"] = true,
-    ["奥利波斯"] = true, ["瓦德拉肯"] = true, ["多恩诺嘉尔"] = true,
-    ["stormwind city"] = true, ["stormwind"] = true, ["ironforge"] = true,
-    ["darnassus"] = true, ["the exodar"] = true, ["exodar"] = true,
-    ["orgrimmar"] = true, ["undercity"] = true, ["thunder bluff"] = true,
-    ["silvermoon city"] = true, ["silvermoon"] = true,
-    ["shattrath city"] = true, ["shattrath"] = true, ["dalaran"] = true,
-    ["boralus"] = true, ["dazar'alor"] = true, ["zuldazar"] = true,
-    ["oribos"] = true, ["valdrakken"] = true, ["dornogal"] = true,
-}
-local MAIN_CITY_NAMES = {}
-for name in pairs(MAIN_CITY_ZONES) do MAIN_CITY_NAMES[#MAIN_CITY_NAMES + 1] = name end
-
-local function IsInMainCity()
-    if type(_G.GetZoneText) ~= "function" then return true end
-    local ok, zone = pcall(GetZoneText)
-    if not ok or type(zone) ~= "string" then return false end
-    if issecretvalue and issecretvalue(zone) then return false end
-    local name = strtrim(zone):gsub("%s+", " "):lower()
-    if name == "" then return false end
-    if MAIN_CITY_ZONES[name] then return true end
-    -- Fallback for zone names with suffixes, e.g. "达拉然（晶歌森林）".
-    for i = 1, #MAIN_CITY_NAMES do
-        local city = MAIN_CITY_NAMES[i]
-        if #city >= 4 and name:find(city, 1, true) then return true end
-    end
-    return false
+    return lastZoneIsCity
 end
 
 local function BubbleHidingActive()
     local db = GetDB()
-    if not (db.enabled and db.hideBubbles and db.includeSay and filtersRegistered) then
-        return false
-    end
-    if db.cityOnlyBubbles and not IsInMainCity() then
-        return false
-    end
-    return true
+    return db.enabled and db.hideBubbles and filtersRegistered
+        and (not db.cityOnlyBubbles or IsInMainCity())
 end
 
-local function SetFrameAlpha(frame, alpha)
-    if frame and type(frame.SetAlpha) == "function" then
-        pcall(frame.SetAlpha, frame, alpha)
-    end
+local FIRST_CHECK_FRAMES = 3
+local LATE_CHECKS = { 0.2, 0.6, 1.5 }   -- seconds after the hidden line
+local HIDDEN_LINE_TTL = 20              -- longer than any bubble stays up
+
+-- outer frame -> { child, font, text, key, ad, rules, blanked }
+local bubbles = setmetatable({}, { __mode = "k" })
+local hiddenLines = {}                  -- comparison key of a hidden line -> time
+local rulesVersion = 0                  -- goes up when a bubble has to be judged again
+local framesLeft, nextLateCheck, hiddenAt = 0, #LATE_CHECKS + 1, 0
+local bubbleFrame = CreateFrame("Frame")
+bubbleFrame:Hide()
+
+local function WakeBubbles(frames)
+    if framesLeft < frames then framesLeft = frames end
+    bubbleFrame:Show()
 end
 
-local function GetFrameAlpha(frame)
-    if frame and type(frame.GetAlpha) == "function" then
-        local ok, alpha = pcall(frame.GetAlpha, frame)
-        if ok and type(alpha) == "number" then return alpha end
-    end
-    return nil
+local function LookForBubbles()
+    nextLateCheck, hiddenAt = 1, GetTime()
+    WakeBubbles(FIRST_CHECK_FRAMES)
 end
 
-local EnsureBubbleHooks, CheckBubbleFrame, QueueBubbleCheck, RestoreBubbleVisibility
-
--- Make a bubble invisible with several independent mechanisms: outer Hide
--- (skin add-ons release on OnHide), hiding + alpha 0 on every frame of the
--- subtree (the balloon child is what the engine actually draws), and hiding
--- any UIParent skin overlay attached to the bubble.
-local function BlankBubble(bubble, frames, diagEntry)
-    local okHide, hideErr = pcall(bubble.Hide, bubble)
-    if diagEntry then
-        diagEntry.hideOk = okHide and true or false
-        if not okHide then diagEntry.hideErr = tostring(hideErr) end
-    end
-    for i = 1, #frames do
-        local frame = frames[i]
-        if frame then
-            if i > 1 then pcall(frame.Hide, frame) end
-            SetFrameAlpha(frame, 0)
-        end
-    end
-    HideBubbleOverlays(bubble, frames)
-    if diagEntry then
-        diagEntry.alphaOuter = GetFrameAlpha(bubble)
-        diagEntry.alphaChild = frames[2] and GetFrameAlpha(frames[2]) or nil
-    end
-    if type(EnsureBubbleHooks) == "function" then EnsureBubbleHooks(bubble) end
-end
-
--- Give a recycled bubble frame its visibility back. Called only once the text
--- is no longer the suppressed line (or when the feature is switched off), so
--- it never resurrects the old advertisement.
-RestoreBubbleVisibility = function(bubble, frames, state, allowShow)
-    hiddenBubbles[bubble] = nil
-    bubbleOverlayCache[bubble] = nil
-    if not bubble or IsBubbleForbidden(bubble) then return end
-    local list = frames or (state and state.frames) or CollectBubbleFrames(bubble)
-    local hasOverlay = HasShownBubbleOverlay(bubble, list)
-    SetFrameAlpha(bubble, 1)
-    if allowShow and type(bubble.IsShown) == "function" then
-        local okShown, shown = pcall(bubble.IsShown, bubble)
-        if okShown and not shown then pcall(bubble.Show, bubble) end
-    end
-    -- If a skin add-on still owns this bubble it keeps the balloon blanked
-    -- itself; restoring the child there would double-draw the engine balloon
-    -- under the skin.
-    if hasOverlay then return end
-    local function restoreChild(frame)
-        if not frame or frame == bubble then return end
-        SetFrameAlpha(frame, 1)
-        -- Always restore the balloon child's own shown flag, even when the
-        -- outer stays hidden: the engine reuses the outer + child pair for
-        -- later messages and only calls outer:Show(), so a child left hidden
-        -- by an earlier suppression would make that later normal bubble
-        -- invisible. Showing a child of the hidden outer renders nothing.
-        if type(frame.IsShown) == "function" then
-            local okShown, shown = pcall(frame.IsShown, frame)
-            if okShown and not shown then pcall(frame.Show, frame) end
-        end
-    end
-    for i = 1, #list do restoreChild(list[i]) end
-    if state and state.frames and state.frames ~= list then
-        for i = 1, #state.frames do restoreChild(state.frames[i]) end
-    end
-end
-
-QueueBubbleCheck = function(outer)
-    if not outer or bubbleCheckQueued[outer] then return end
-    if not (C_Timer and C_Timer.After) then return end
-    bubbleCheckQueued[outer] = true
-    -- C_Timer.After(0) runs at the start of the next frame, after the engine
-    -- has filled in the new line's text on a recycled bubble.
-    C_Timer.After(0, function()
-        bubbleCheckQueued[outer] = nil
-        if not BubbleHidingActive() then return end
-        CheckBubbleFrame(outer)
-    end)
-end
-
-EnsureBubbleHooks = function(outer)
-    if not outer or bubbleHooksInstalled[outer] then return end
-    bubbleHooksInstalled[outer] = true
-    if type(outer.HookScript) ~= "function" then return end
-    pcall(outer.HookScript, outer, "OnShow", function(self)
-        if not BubbleHidingActive() then return end
-        -- Engine re-show: allow a bounded overlay rescan (at most twice a
-        -- second) in case the skin redrew its overlay for this bubble.
-        local cache = bubbleOverlayCache[self]
-        if cache then
-            local now = NowSeconds()
-            if (now - cache.lastScan) >= 0.5 then
-                cache.first = now
-            end
-        end
-        QueueBubbleCheck(self)
-    end)
-    pcall(outer.HookScript, outer, "OnHide", function(self)
-        local state = hiddenBubbles[self]
-        if state and not IsBubbleForbidden(self) then
-            HideBubbleOverlays(self, state.frames)
-        end
-    end)
-end
-
--- Decide what to do with one bubble frame right now: keep suppressing it if
--- its text is an ad or still the remembered hidden line; restore it if the
--- pooled frame was recycled for a different (ordinary) line; hide it if a new
--- ad landed in a frame we had not seen before.
-CheckBubbleFrame = function(outer)
-    if not outer then return end
-    if IsBubbleForbidden(outer) then
-        hiddenBubbles[outer] = nil
-        return
-    end
+-- Called once for every line that is kept out of the chat windows.
+local function HideBubbleOf(event, msg)
+    if event ~= "CHAT_MSG_SAY" and event ~= "CHAT_MSG_YELL" then return end
     if not BubbleHidingActive() then return end
-    local state = hiddenBubbles[outer]
-    local shown, frames = BubbleVisibleText(outer)
-    if not shown then
-        if state then
-            RestoreBubbleVisibility(outer, frames, state, false)
-        end
-        return
+    local now = GetTime()
+    for key, time in pairs(hiddenLines) do
+        if now - time > HIDDEN_LINE_TTL then hiddenLines[key] = nil end
     end
-    EnsureBubbleHooks(outer)
-    -- Fast path: still the remembered suppressed line. Skip Classify entirely.
-    if state then
-        local same = (state.msg == shown)
-        if not same and state.key then
-            local key = BubbleShownKey(outer, shown)
-            same = (key ~= nil and key == state.key)
-        end
-        if same then
-            state.frames = frames
-            BlankBubble(outer, frames)
-            return
-        end
-    end
-    local isAd = BubbleClassifyCached(outer, shown)
-    if isAd then
-        local key = BubbleShownKey(outer, shown)
-        if not state then
-            state = {}
-            hiddenBubbles[outer] = state
-        end
-        state.key = key or state.key
-        state.msg = shown
-        state.frames = frames
-        BlankBubble(outer, frames)
-    elseif state then
-        -- Recycled for a normal line: give the frame back its visibility.
-        RestoreBubbleVisibility(outer, frames, state, true)
-    end
+    local key = Core.MakeKey(msg)
+    if key ~= "" then hiddenLines[key] = now end
+    LookForBubbles()
 end
 
-local function MarkBubbleHidden(bubble, frames, msg, key)
-    local state = hiddenBubbles[bubble]
-    if not state then
-        state = {}
-        hiddenBubbles[bubble] = state
-    end
-    state.key = key or BubbleTextKey(msg)
-    state.msg = msg
-    state.frames = frames
-    EnsureBubbleHooks(bubble)
-    BlankBubble(bubble, frames)
+local function OnBubbleShow()
+    -- The text may be filled in right after this, and a skin add-on may still
+    -- be about to draw its own bubble, so look on the following frames.
+    if BubbleHidingActive() then WakeBubbles(2) end
 end
 
--- Fetch active bubbles. Normally GetAllChatBubbles(false) lists every open
--- world bubble; if that call is empty or fails, fall back to
--- GetAllChatBubbles(true) and skip forbidden frames ourselves. This keeps
--- working even if a client build treats the boolean argument differently.
--- Returns list, ok, countFalse, countTrue.
-local function FetchChatBubbles()
-    if not (_G.C_ChatBubbles and type(C_ChatBubbles.GetAllChatBubbles) == "function") then
-        return nil, false, -1, -1
-    end
-    local okFalse, listFalse = pcall(C_ChatBubbles.GetAllChatBubbles, false)
-    local countFalse = (okFalse and type(listFalse) == "table") and #listFalse or -1
-    if countFalse > 0 then
-        return listFalse, true, countFalse, countFalse
-    end
-    local okTrue, listTrue = pcall(C_ChatBubbles.GetAllChatBubbles, true)
-    local countTrue = (okTrue and type(listTrue) == "table") and #listTrue or -1
-    if countTrue > 0 then
-        return listTrue, true, countFalse, countTrue
-    end
-    if okFalse and type(listFalse) == "table" then
-        return listFalse, true, countFalse, countTrue
-    end
-    return nil, false, countFalse, countTrue
+local function ReadBubbleParts(outer)
+    local child = outer:GetChildren()
+    return child, child and child.String
 end
 
--- tracked (optional) remembers hidden bubble frames for the duration of this
--- hidden message's retry passes. GetAllChatBubbles may stop listing a bubble
--- once it was hidden, while the engine or a skin add-on can still touch it a
--- frame later; remembered entries are re-checked and re-blanked.
-local function HideMatchingBubble(msg, tracked)
-    local key = BubbleTextKey(msg)
-    local hiddenAny = false
-
-    local bubbles = FetchChatBubbles()
-    if type(bubbles) == "table" then
-        for i = 1, #bubbles do
-            local bubble = bubbles[i]
-            if bubble and not IsBubbleForbidden(bubble) then
-                EnsureBubbleHooks(bubble)
-                local matched, frames = BubbleHasMatchingText(bubble, msg, key)
-                if matched then
-                    MarkBubbleHidden(bubble, frames, msg, key)
-                    if tracked then
-                        local found = false
-                        for j = 1, #tracked do
-                            if tracked[j].bubble == bubble then
-                                tracked[j].frames = frames
-                                found = true
-                                break
-                            end
-                        end
-                        if not found then
-                            tracked[#tracked + 1] = { bubble = bubble, frames = frames }
-                        end
-                    end
-                    hiddenAny = true
-                end
-            end
-        end
-    end
-
-    if tracked then
-        local i = 1
-        while i <= #tracked do
-            local entry = tracked[i]
-            local bubble = entry.bubble
-            if bubble and not IsBubbleForbidden(bubble) then
-                local matched, frames = BubbleHasMatchingText(bubble, msg, key)
-                if matched then
-                    entry.frames = frames
-                    MarkBubbleHidden(bubble, frames, msg, key)
-                    hiddenAny = true
-                    i = i + 1
-                else
-                    -- Frame was recycled for a different line: let the normal
-                    -- check restore it (or hide it if the new line is an ad).
-                    if hiddenBubbles[bubble] then CheckBubbleFrame(bubble) end
-                    table.remove(tracked, i)
-                end
-            else
-                table.remove(tracked, i)
-            end
-        end
-    end
-    return hiddenAny
-end
-
--- Periodic fallback sweep (twice a second, open world only): suppresses any
--- visible bubble whose text itself classifies as an ad / lockpicking / buff
--- request, even if event-time interception missed it (late spawn, frame
--- re-shown by the engine, a bubble that survived /reload). Frame structure and
--- classification results are cached per bubble, so unchanged bubbles cost a
--- GetText + table lookup. Also re-blanks remembered bubbles that dropped out
--- of GetAllChatBubbles, and restores pooled frames recycled for ordinary
--- lines. Respects per-category switches and the /say switch.
-local function SweepAdBubbles()
-    local db = GetDB()
-    local diag = { at = time(), sweep = db.diagSweep or 0, bubbles = {} }
-    local ok, err = pcall(function()
-        diag.api = _G.C_ChatBubbles ~= nil
-            and type(C_ChatBubbles.GetAllChatBubbles) == "function"
-        local bubbles, okList, countFalse, countTrue = FetchChatBubbles()
-        diag.okList = okList and true or false
-        diag.countFalse = countFalse
-        diag.countTrue = countTrue
-        if not okList or type(bubbles) ~= "table" then
-            diag.listError = "GetAllChatBubbles failed"
-            return
-        end
-        local count = #bubbles
-        diag.count = count
-        local listed = {}
-        for i = 1, count do
-            local bubble = bubbles[i]
-            if bubble then
-                local forbidden = IsBubbleForbidden(bubble)
-                local entry = { i = i, forbidden = forbidden }
-                if #diag.bubbles < 8 then diag.bubbles[#diag.bubbles + 1] = entry end
-                if not forbidden then
-                    listed[bubble] = true
-                    EnsureBubbleHooks(bubble)
-                    local shown, frames, textCount = BubbleVisibleText(bubble)
-                    entry.frames = #frames
-                    entry.fonts = textCount
-                    entry.text = shown and string.sub(shown, 1, 140) or "<nil>"
-                    local okShown, isShown = pcall(bubble.IsShown, bubble)
-                    entry.outerShown = okShown and isShown and true or false
-                    if shown then
-                        local isAd, info = BubbleClassifyCached(bubble, shown)
-                        entry.ad = isAd
-                        entry.enc = info and info.enchant or false
-                        entry.wat = info and info.water or false
-                        entry.lock = info and info.lock or false
-                        entry.buff = info and info.buff or false
-                        local state = hiddenBubbles[bubble]
-                        if isAd then
-                            if not state then
-                                state = {}
-                                hiddenBubbles[bubble] = state
-                            end
-                            if state.msg ~= shown or not state.key then
-                                state.key = BubbleShownKey(bubble, shown)
-                                state.msg = shown
-                            end
-                            state.frames = frames
-                            BlankBubble(bubble, frames, entry)
-                            entry.hid = true
-                            diag.hid = (diag.hid or 0) + 1
-                        elseif state then
-                            local same = (state.msg == shown)
-                            if not same and state.key then
-                                local key = BubbleShownKey(bubble, shown)
-                                same = (key ~= nil and key == state.key)
-                            end
-                            if same then
-                                state.frames = frames
-                                BlankBubble(bubble, frames, entry)
-                                entry.hid = true
-                                diag.hid = (diag.hid or 0) + 1
-                            else
-                                entry.restored = true
-                                RestoreBubbleVisibility(bubble, frames, state, true)
-                            end
-                        end
-                    end
-                end
-            end
-        end
-        -- Remembered bubbles that dropped out of GetAllChatBubbles (hidden
-        -- frames are not listed): keep re-blanking while they still carry the
-        -- suppressed text, restore once recycled for a different line.
-        local remembered = {}
-        for outer in pairs(hiddenBubbles) do remembered[#remembered + 1] = outer end
-        for i = 1, #remembered do
-            local outer = remembered[i]
-            local state = hiddenBubbles[outer]
-            if state and not listed[outer] then
-                diag.tracked = (diag.tracked or 0) + 1
-                if IsBubbleForbidden(outer) then
-                    hiddenBubbles[outer] = nil
-                else
-                    local shown, frames = BubbleVisibleText(outer)
-                    if shown then
-                        local same = (state.msg == shown)
-                        if not same and state.key then
-                            local key = BubbleShownKey(outer, shown)
-                            same = (key ~= nil and key == state.key)
-                        end
-                        if same then
-                            state.frames = frames
-                            BlankBubble(outer, frames)
-                        else
-                            RestoreBubbleVisibility(outer, frames, state, true)
-                        end
-                    else
-                        RestoreBubbleVisibility(outer, frames, state, false)
-                    end
-                end
-            end
-        end
-    end)
-    diag.ok = ok
-    if not ok then diag.err = tostring(err) end
-    -- Only keep diagnostics from sweeps that actually saw bubbles / tracked
-    -- frames (or hit an API/script error); empty sweeps should not overwrite a
-    -- useful snapshot.
-    if not ok or not diag.okList or (diag.count and diag.count > 0)
-        or (diag.tracked and diag.tracked > 0) then
-        db.diagBubble = diag
-    else
-        db.diagEmptySweeps = (db.diagEmptySweeps or 0) + 1
-    end
-end
-
--- Switch-off path: undo our alpha blanking on any frame we still remember.
-local function RestoreAllHiddenBubbles()
-    local list = {}
-    for outer in pairs(hiddenBubbles) do list[#list + 1] = outer end
+-- Every bubble frame is looked up and hooked once per session. Forbidden
+-- frames raise on any access, hence the pcalls here and below.
+local function AdoptNewBubbles()
+    local ok, list = pcall(C_ChatBubbles.GetAllChatBubbles)
+    if not ok or type(list) ~= "table" then return end
     for i = 1, #list do
         local outer = list[i]
-        local state = hiddenBubbles[outer]
-        if not IsBubbleForbidden(outer) then
-            RestoreBubbleVisibility(outer, CollectBubbleFrames(outer), state, false)
-        else
-            hiddenBubbles[outer] = nil
+        if not bubbles[outer] and not outer:IsForbidden() then
+            local read, child, font = pcall(ReadBubbleParts, outer)
+            if read and font then
+                bubbles[outer] = { child = child, font = font }
+                pcall(outer.HookScript, outer, "OnShow", OnBubbleShow)
+            end
         end
     end
 end
 
--- Twice a second is plenty for the fallback sweep: fresh hidden messages are
--- handled immediately by the event-time retries, and re-shown / recycled
--- frames by the OnShow hook. This keeps idle overhead near zero.
-local BUBBLE_SWEEP_INTERVAL = 0.5
-local bubbleSweepFrame = CreateFrame("Frame", "AllShutBubbleSweepFrame")
-local bubbleSweepElapsed = 0
-bubbleSweepFrame:SetScript("OnUpdate", function(_, elapsed)
-    bubbleSweepElapsed = bubbleSweepElapsed + (elapsed or 0)
-    if bubbleSweepElapsed < BUBBLE_SWEEP_INTERVAL then return end
-    bubbleSweepElapsed = 0
-    local db = GetDB()
-    db.diagSweep = (db.diagSweep or 0) + 1
-    local inCity = IsInMainCity()
-    local active = db.enabled and db.hideBubbles and db.includeSay and filtersRegistered
-        and (not db.cityOnlyBubbles or inCity)
-    local target = active and GetAdWindow() or nil
-    db.diagState = (db.enabled and "E" or "-") .. (db.hideBubbles and "H" or "-")
-        .. (db.includeSay and "S" or "-") .. (filtersRegistered and "F" or "-")
-        .. (target and "W" or "-") .. (db.cityOnlyBubbles and "O" or "-")
-        .. (inCity and "C" or "-")
-    if active and target then
-        SweepAdBubbles()
-    else
-        -- Also the leave-city / switch-off path: restore blanked frames
-        -- immediately and stop the bubble scanner while outside cities.
-        RestoreAllHiddenBubbles()
+-- Skin add-ons such as EllesmereUI draw their own bubble on UIParent, marked
+-- with .outer, and release it when the outer frame hides. One that is still up
+-- after that is hidden directly. UIParent has well over a thousand children,
+-- so they are only walked when that number has changed.
+local skinBubbles, knownChildren = {}, 0   -- outer frame -> the skin's frame
+
+local function GetOuterField(frame) return frame.outer end
+
+local function GetSkinBubble(outer)
+    if not skinBubbles[outer] then
+        local count = UIParent:GetNumChildren()
+        if count ~= knownChildren then
+            knownChildren = count
+            local children = { UIParent:GetChildren() }
+            for i = 1, #children do
+                local ok, owner = pcall(GetOuterField, children[i])
+                if ok and type(owner) == "table" then skinBubbles[owner] = children[i] end
+            end
+        end
     end
+    return skinBubbles[outer]
+end
+
+local function BlankBubble(outer, bubble)
+    bubble.blanked = true
+    outer:Hide()
+    outer:SetAlpha(0)
+    bubble.child:Hide()
+    local skin = GetSkinBubble(outer)
+    if skin and skin:IsShown() then skin:Hide() end
+end
+
+-- Gives a blanked frame back to the engine. It is not shown here: the engine
+-- does that for its next line, and the old one must not come back.
+local function RestoreBubble(outer, bubble)
+    if outer:IsForbidden() then return end
+    bubble.blanked = false
+    outer:SetAlpha(1)
+    bubble.child:Show()
+end
+
+local function ShouldBlank(bubble, text)
+    if bubble.text ~= text or bubble.rules ~= rulesVersion then
+        bubble.text, bubble.rules = text, rulesVersion
+        bubble.key = Core.MakeKey(text)
+        -- A bubble does not tell /say from /yell, so while ads in /say are to
+        -- be left alone only the recorded lines count.
+        bubble.ad = GetDB().includeSay and ClassifyText(text).ad
+    end
+    if bubble.ad then return true end
+    local hidden = hiddenLines[bubble.key]
+    return hidden ~= nil and GetTime() - hidden <= HIDDEN_LINE_TTL
+end
+
+local function CheckBubble(outer, bubble)
+    if outer:IsForbidden() then return end
+    local text = bubble.font:GetText()
+    if IsPlainString(text) and text ~= "" and ShouldBlank(bubble, text) then
+        BlankBubble(outer, bubble)
+    elseif bubble.blanked then
+        RestoreBubble(outer, bubble)
+    end
+end
+
+local function RestoreAllBubbles()
+    for outer, bubble in pairs(bubbles) do
+        if bubble.blanked then pcall(RestoreBubble, outer, bubble) end
+    end
+end
+
+bubbleFrame:SetScript("OnUpdate", function(self)
+    local due = framesLeft > 0
+    if due then framesLeft = framesLeft - 1 end
+    while LATE_CHECKS[nextLateCheck] and GetTime() - hiddenAt >= LATE_CHECKS[nextLateCheck] do
+        nextLateCheck = nextLateCheck + 1
+        due = true
+    end
+    if due and BubbleHidingActive() then
+        AdoptNewBubbles()
+        for outer, bubble in pairs(bubbles) do pcall(CheckBubble, outer, bubble) end
+    end
+    if framesLeft == 0 and not LATE_CHECKS[nextLateCheck] then self:Hide() end
 end)
 
--- Called from the filter when a SAY / YELL line is hidden (ad moved to the ad
--- tab, or duplicate ordinary shout suppressed). Guarded so the several chat
--- frames processing one event schedule only one bubble scan.
-local function MaybeHideBubble(event, msg, senderArg, lineID)
-    if event ~= "CHAT_MSG_SAY" and event ~= "CHAT_MSG_YELL" then return end
-    local db = GetDB()
-    if not (db.enabled and db.hideBubbles and db.includeSay and filtersRegistered) then
-        return
-    end
-    if not (_G.C_ChatBubbles and type(C_ChatBubbles.GetAllChatBubbles) == "function"
-        and C_Timer and C_Timer.After) then
-        return
-    end
-    local tick = NowSeconds()
-    local sig = event .. "\0" .. tostring(lineID or "") .. "\0"
-        .. tostring(senderArg) .. "\0" .. msg
-    if bubbleGuard.sig == sig then
-        local age = tick - bubbleGuard.tick
-        if age >= 0 and age < BUBBLE_GUARD_WINDOW then return end
-    end
-    bubbleGuard.sig, bubbleGuard.tick = sig, tick
-
-    -- Default mode only intercepts bubbles in main cities; outside cities
-    -- skip scheduling the retry timers entirely (no bubble work at all).
-    if db.cityOnlyBubbles and not IsInMainCity() then return end
-
-    -- The engine builds bubbles a frame or more after the chat event, and may
-    -- re-show its frame while the message is active. Scan repeatedly for ~2s;
-    -- each pass is cheap (cached structure/classification/overlays) and
-    -- idempotent, and tracking persists via hiddenBubbles afterwards.
-    local tracked = {}
-    local delays = { 0, 0.08, 0.2, 0.45, 0.9, 1.6 }
-    for i = 1, #delays do
-        C_Timer.After(delays[i], function()
-            if BubbleHidingActive() then
-                HideMatchingBubble(msg, tracked)
-            end
-        end)
-    end
+-- After a setting or the zone has changed: judge the bubbles on screen again,
+-- or give the blanked ones back when hiding is off. Lines hidden under the old
+-- settings no longer count.
+local function RefreshBubbles()
+    rulesVersion = rulesVersion + 1
+    hiddenLines = {}
+    if BubbleHidingActive() then LookForBubbles() else RestoreAllBubbles() end
 end
 
 -------------------------------------------------------------------------------
 -- Message filter
 -------------------------------------------------------------------------------
+-- The client runs the filter once per chat frame for every line, ten times for
+-- channel chat. The first call works out what happens to the line; the others
+-- get the same answer from `line`, which also keeps all windows consistent.
 
-local function CurrentClassifyOpts()
+local line = {}
+
+local function StartLine(event, msg, sender, lineID, now)
+    CleanUpHistory(now)
+    line.event, line.msg, line.sender, line.id, line.time = event, msg, sender, lineID, now
+    line.tab, line.tabID = GetAdWindow()
+    -- While the tab does not listen, nothing may be taken out of the others.
+    line.isAd = line.tab ~= nil and not chatLocked
+        and (GetDB().includeSay or event ~= "CHAT_MSG_SAY") and ClassifyText(msg).ad
+    line.tabDone, line.chatDone = false, false
+    if line.isAd then HideBubbleOf(event, msg) end
+end
+
+local function Count(what)
+    sessionStats[what] = sessionStats[what] + 1
+    RefreshStats()
+end
+
+-- Both Decide functions return whether to hide the line, and otherwise the
+-- text to show instead (nil keeps the original).
+local function DecideAd(msg, sender, now)
     local db = GetDB()
-    return {
-        enchant = db.enchant,
-        water = db.water,
-        lock = db.lock,
-        buffRequest = db.buffRequest,
-        extraList = extraList,
-    }
-end
-
-local function CountMoved(simplified)
-    sessionStats.moved = sessionStats.moved + 1
-    if simplified then
-        sessionStats.simplified = sessionStats.simplified + 1
+    local text, key = msg, nil
+    if db.simplify then
+        text, key = Core.CleanMessage(msg)
+    elseif db.dedupe then
+        key = Core.MakeKey(msg)
     end
+    if db.dedupe and key ~= ""
+        and IsRepeat(adHistory, sender, key, now, db.dedupeMinutes * 60, true) then
+        Count("deduped")
+        return true
+    end
+    Count("moved")
+    if text == msg or text == "" then return false end
+    Count("simplified")
+    return false, text
 end
 
-local function FrameHasBaseChannel(frame, base)
-    local list = frame and frame.channelList
-    if type(list) ~= "table" then return false end
-    local lbase = string.lower(base)
-    for _, value in pairs(list) do
-        if type(value) == "string"
-            and not (issecretvalue and issecretvalue(value)) then
-            local lv = string.lower(value)
-            if lv == lbase then return true end
-            local stripped = lv:match("^%d+%.%s*(.+)$")
-            if stripped == lbase then return true end
+local function DecideChat(event, msg, sender, now)
+    local db = GetDB()
+    local text, key = msg, nil
+    if db.normalClean then
+        text, key = Core.CleanChatMessage(msg)
+    else
+        key = Core.MakeKey(msg)
+    end
+    if db.normalDedupe and #key >= NORMAL_MIN_KEY_BYTES
+        and IsRepeat(chatHistory, sender, key, now, NORMAL_TTL) then
+        Count("normalDeduped")
+        HideBubbleOf(event, msg)
+        return true
+    end
+    if text == msg or text == "" then return false end
+    Count("simplified")
+    return false, text
+end
+
+-- Would this frame display a line from that channel? At login the tab exists
+-- shortly before its channels are synced, and a line that no window shows must
+-- not count as already seen.
+local function ShowsChannel(frame, channel, zoneID)
+    if not IsPlainString(channel) or channel == "" then
+        return true -- unknown argument layout: let the client route it
+    end
+    if FrameHasChannel(frame, channel) then return true end
+    local zones = frame.zoneChannelList
+    if type(zones) == "table" and type(zoneID) == "number" and zoneID > 0 then
+        for _, zone in pairs(zones) do
+            if zone == zoneID then return true end
         end
     end
     return false
 end
 
--- At login the target tab can briefly exist before its channel list has been
--- synced. CHAT_MSG_CHANNEL filter callbacks still fire for it, so make sure
--- the line would really land in the tab before consuming dedupe state.
--- Filter varargs mirror the event: 1 sender, 2 language, 3 channelName,
--- 4 playerName2, 5 flags, 6 zoneChannelID, 7 channelIndex, 8 baseName.
-local function TargetCanShowChannel(target, ...)
-    local base = select(8, ...)
-    if type(base) ~= "string" or base == ""
-        or (issecretvalue and issecretvalue(base)) then
-        return true -- unknown argument layout: fail safe, let Blizzard route it
+local function IsTab(frame, tab, tabID)
+    return tab ~= nil and (frame == tab or (frame.GetID ~= nil and frame:GetID() == tabID))
+end
+
+-- The arguments after msg are those of the chat event: sender, language,
+-- channel label, second name, flags, zone channel ID, channel index, channel
+-- name, language ID, line ID.
+local function FilterMessage(frame, event, msg, sender, _, _, _, _, zoneID, _, channel, _, lineID)
+    -- Emotes and community chat are never ads, and a line whose sender is kept
+    -- from add-ons cannot be handled. The ad tab does not show them; the other
+    -- windows do, untouched.
+    if event == "CHAT_MSG_EMOTE" or event == "CHAT_MSG_TEXT_EMOTE"
+        or event == "CHAT_MSG_COMMUNITIES_CHANNEL" or not IsPlainString(sender) then
+        return IsTab(frame, GetAdWindow())
     end
-    if FrameHasBaseChannel(target, base) then return true end
-    local zoneID = select(6, ...)
-    if type(zoneID) == "number" and zoneID > 0 then
-        local zones = target.zoneChannelList
-        if type(zones) == "table" then
-            for _, z in pairs(zones) do
-                if z == zoneID then return true end
+
+    local now = GetTime()
+    if line.msg ~= msg or line.sender ~= sender or line.event ~= event
+        or line.id ~= lineID or line.time ~= now then
+        StartLine(event, msg, sender, lineID, now)
+    end
+
+    if IsTab(frame, line.tab, line.tabID) then
+        -- Only ads belong in the dedicated tab.
+        if not line.isAd then return true end
+        if not line.tabDone then
+            if event == "CHAT_MSG_CHANNEL" and not ShowsChannel(frame, channel, zoneID) then
+                return false
             end
+            line.tabDone = true
+            line.tabHide, line.tabText = DecideAd(msg, sender, now)
         end
-    end
-    return false
-end
-
-local function FilterMessage(self, event, msg, ...)
-    if type(msg) ~= "string" or msg == "" then return false end
-    -- Restricted content can hide the sender from addons; leave those lines
-    -- completely untouched (fail open) instead of moving half-secret data.
-    local senderArg = select(1, ...)
-    if issecretvalue and issecretvalue(senderArg) then return false end
-    local db = GetDB()
-    local target, targetID = GetAdWindow()
-    local selfID = (self and self.GetID) and self:GetID() or nil
-    local isTarget = target ~= nil
-        and ((self == target) or (selfID ~= nil and selfID == targetID))
-
-    -- Emotes bundled with the SAY group are never ads; only the ad tab needs
-    -- them hidden (other windows keep their normal emotes).
-    if event == "CHAT_MSG_EMOTE" or event == "CHAT_MSG_TEXT_EMOTE" then
-        return isTarget and true or false
+        return line.tabHide, line.tabText
     end
 
-    if event == "CHAT_MSG_CHANNEL" then
-        -- A frame that is not subscribed to this channel will drop the line
-        -- anyway (and the ad tab must not consume dedupe state before its
-        -- channel sync finishes). Skip classification for those frames.
-        local checkFrame = isTarget and target or self
-        if checkFrame and not TargetCanShowChannel(checkFrame, ...) then
+    -- Every other chat window (综合, Party, any user-created tabs, ...) loses
+    -- the ads. The ordinary chat that stays is tidied: repeated text inside a
+    -- line is collapsed, and the same sender's repeated shout dropped for 60s.
+    if line.isAd then return true end
+    if not line.chatDone then
+        local db = GetDB()
+        if not (db.normalClean or db.normalDedupe) then return false end
+        if event == "CHAT_MSG_CHANNEL" and not ShowsChannel(frame, channel, zoneID) then
             return false
         end
+        line.chatDone = true
+        line.chatHide, line.chatText = DecideChat(event, msg, sender, now)
     end
-
-    local sayAsAd = db.includeSay or event ~= "CHAT_MSG_SAY"
-    if isTarget and not sayAsAd then
-        -- "/say" recognition is off: the ad tab never shows SAY lines.
-        return true
-    end
-    local adRoutingActive = target ~= nil and sayAsAd
-
-    local info
-    if adRoutingActive then
-        info = Core.Classify(msg, CurrentClassifyOpts())
-    end
-
-    if isTarget then
-        -- Only ads belong in the dedicated tab.
-        if not info or not info.ad then return true end
-        MaybeHideBubble(event, msg, senderArg, select(10, ...))
-
-        local display, key
-        if db.simplify then
-            display, key = Core.CleanMessage(msg)
-        else
-            display = msg
-            key = Core.MakeKey(msg)
-        end
-        if type(display) ~= "string" or display == "" then display = msg end
-
-        local sender = senderArg
-        if type(sender) ~= "string" then sender = "" end
-        sender = strtrim(sender):lower()
-        local now = time()
-
-        if db.dedupe then
-            local ttl = db.dedupeMinutes * 60
-            if IsDuplicateAd(sender, key, now, ttl) then
-                sessionStats.deduped = sessionStats.deduped + 1
-                return true
-            end
-            RememberAd(sender, key, now, ttl)
-        end
-
-        CountMoved(display ~= msg)
-        if display ~= msg then
-            return false, display
-        end
-        return false
-    end
-
-    -- Every other chat window (综合, Party, any user-created tabs, ...):
-    -- hide ads that are being routed to the ad tab...
-    if adRoutingActive and info and info.ad then
-        MaybeHideBubble(event, msg, senderArg, select(10, ...))
-        return true
-    end
-
-    -- ...and tidy the ordinary chat that stays here: collapse repeated text
-    -- inside a message and drop the same sender's repeated shout for 60s.
-    -- (When includeSay is off, SAY ads are treated as ordinary SAY chat too.)
-    if not (db.normalClean or db.normalDedupe) then return false end
-    -- Unified chat event layout: arg11 (10th vararg after msg) is the lineID.
-    local hide, replacement = DecideNormal(senderArg, event, msg, select(10, ...))
-    if hide then
-        MaybeHideBubble(event, msg, senderArg, select(10, ...))
-        return true
-    end
-    if type(replacement) == "string" and replacement ~= msg then
-        return false, replacement
-    end
-    return false
+    return line.chatHide, line.chatText
 end
 
 -- Filter callbacks can run in restricted content where messages are secret
 -- values. Never touch those, and never let an unexpected error break chat.
-local function SafeFilter(self, event, msg, ...)
-    if type(msg) ~= "string" then return false end
-    if issecretvalue and issecretvalue(msg) then return false end
-    local ok, hide, replacement = pcall(FilterMessage, self, event, msg, ...)
+local function SafeFilter(frame, event, msg, ...)
+    if not IsPlainString(msg) or msg == "" then return false end
+    local ok, hide, text = pcall(FilterMessage, frame, event, msg, ...)
     if not ok then
         lastFilterError = tostring(hide)
         return false
     end
-    if hide then return true end
-    if type(replacement) == "string" then
-        return false, replacement, ...
-    end
-    return false
+    if text and not hide then return false, text, ... end
+    return hide
 end
 
 local function SetFilters(on)
@@ -1953,14 +1130,17 @@ local function ApplyState(allowCreate)
             return false
         end
         SyncAdWindowChannels()
+        RefreshBubbles()
         return true
     else
         SetFilters(false)
+        RefreshBubbles()
         local frame, id = adFrame, adFrameID
         if not (frame and id and IsWindowActive(id)) then
             frame, id = FindAdWindow()
         end
         if frame then StripAdWindow(frame, id) end
+        UpdateListening()
         return true
     end
 end
@@ -1988,28 +1168,29 @@ local function SetEnabled(on, silent)
     return true
 end
 
-local function ClearDedupeWithMessage()
-    ClearAllDedupe()
-    Print("已清空重复判定记录（广告与普通聊天），之后同样的喊话会重新显示一次。")
+-- Both return what to tell the player; RebuildAdWindow returns first whether
+-- the tab is there now.
+local function ClearHistory()
+    ClearDedupe()
+    ClearNormalDedupe()
+    return "已清空去重记录，相同的喊话会重新显示一次。"
 end
 
 local function RebuildAdWindow()
     local db = GetDB()
     adFrame, adFrameID, adCacheDirty = nil, nil, true
     if not db.enabled then
-        Print("过滤当前处于停用状态，请先 /allshut on 再重建标签页。")
-        return
+        return false, "过滤当前处于停用状态，请先启用再重建标签页。"
     end
     local frame, id = EnsureAdWindow(true, true)
-    if frame then
-        adFrame, adFrameID = frame, id
-        ConfigureAdWindow(frame, id)
-        SetFilters(true)
-        SyncAdWindowChannels()
-        Print("标签页「" .. GetTabName() .. "」已就绪（窗口 #" .. tostring(id) .. "）。")
-    else
-        Print("未能创建「" .. GetTabName() .. "」标签页，请确认还有空闲的聊天窗口位置。")
+    if not frame then
+        return false, "聊天窗口已满，请先关掉一个不用的标签再试。"
     end
+    adFrame, adFrameID = frame, id
+    ConfigureAdWindow(frame, id)
+    SetFilters(true)
+    SyncAdWindowChannels()
+    return true, "标签页「" .. GetTabName() .. "」已就绪。"
 end
 
 local function PrintStatus()
@@ -2019,6 +1200,9 @@ local function PrintStatus()
         .. " | 过滤器：" .. (filtersRegistered and "已挂载" or "未挂载")
         .. " | 标签页：" .. (frame and ("已就绪 #" .. tostring(id) .. "「" .. GetTabName() .. "」")
             or ("未找到「" .. GetTabName() .. "」")))
+    if db.enabled and chatLocked then
+        Print("已暂停搬移：副本和战场里，游戏不让插件读取聊天。广告会留在原来的聊天栏，离开后自动恢复。")
+    end
     Print("标签名称：" .. GetTabName() .. "（可在 /allshut 面板自定义，或输入 /allshut rename 新名字）")
     Print("识别：附魔=" .. (db.enchant and "开" or "关")
         .. " 大水/开门=" .. (db.water and "开" or "关")
@@ -2054,454 +1238,416 @@ end
 -------------------------------------------------------------------------------
 -- Options panel
 -------------------------------------------------------------------------------
+-- Built when it is first opened. The main switch, the current state and the
+-- counters stay on top; the settings are on four pages picked on the left.
+
+local ROW_HEIGHT, ROW_WIDTH = 44, 475
+local GOLD, GREY, DIM = { 1, 0.82, 0 }, { 0.78, 0.78, 0.78 }, { 0.5, 0.5, 0.5 }
+local GREEN, RED = { 0.56, 0.88, 0.56 }, { 1, 0.42, 0.42 }
+local STATUS_ICONS = {
+    on = "common-icon-checkmark", off = "common-icon-yellowx", problem = "services-icon-warning",
+}
+
+local TAB_NAME_NOTE = "最多 8 个汉字，按回车或点别处保存"
+local CLEAR_NOTE = "清空后，隐藏过的重复内容会重新显示一次"
+local REBUILD_NOTE = "标签被关掉或不见时，点这里重新创建"
+
+local function Paint(fs, color, text)
+    fs:SetTextColor(color[1], color[2], color[3])
+    if text then fs:SetText(text) end
+end
+
+local function SetStatus(status, icon, text)
+    status.icon:SetAtlas(STATUS_ICONS[icon])
+    status.icon:SetDesaturated(icon == "off")
+    status:SetText(text)
+end
+
+local function EnableToggle(toggle, enabled)
+    toggle:SetEnabled(enabled)
+    toggle.hover:SetShown(enabled)
+    Paint(toggle.title, enabled and GOLD or DIM)
+    Paint(toggle.note, enabled and GREY or DIM)
+end
+
+function RefreshStats()
+    local f = optionsFrame
+    if not (f and f:IsShown()) then return end
+    f.moved:SetText(sessionStats.moved)
+    f.deduped:SetText(sessionStats.deduped + sessionStats.normalDeduped)
+    f.simplified:SetText(sessionStats.simplified)
+end
+
+-- Everything that reports a state or depends on another setting. The edit
+-- boxes are left alone, so this is safe while the player is typing.
+local function RefreshStatus()
+    local f = optionsFrame
+    if not (f and f:IsShown()) then return end
+    local db, tab = GetDB(), "「" .. GetTabName() .. "」"
+
+    if not db.enabled then
+        SetStatus(f.status, "off", "已停用，聊天恢复原样，设置会保留")
+        SetStatus(f.tabStatus, "off", "过滤已停用，" .. tab .. "不再收消息，启用后才能重建")
+    elseif not FindAdWindow() then
+        SetStatus(f.status, "problem", "标签不见了，请到「独立标签」页重建")
+        SetStatus(f.tabStatus, "problem", "找不到" .. tab .. "，广告暂时留在原来的聊天栏")
+    elseif chatLocked then
+        SetStatus(f.status, "off", "已暂停，游戏不让插件读取这里的聊天")
+        SetStatus(f.tabStatus, "off", "副本和战场里暂停收消息，离开后自动恢复")
+    else
+        SetStatus(f.status, "on", "运行中，广告会移到" .. tab .. "标签")
+        SetStatus(f.tabStatus, "on", tab .. "已就绪，点聊天栏上的这个标签就能看到广告")
+    end
+
+    local zone = GetZoneText()
+    if not IsPlainString(zone) or zone == "" then zone = "当前区域" end
+    if not (db.enabled and db.hideBubbles) then
+        SetStatus(f.bubbleStatus, "off", "没有开启，气泡保持原样")
+    elseif not db.cityOnlyBubbles then
+        SetStatus(f.bubbleStatus, "on", "所有区域都会隐藏广告气泡")
+    elseif IsInMainCity() then
+        SetStatus(f.bubbleStatus, "on", zone .. "是主城，正在隐藏广告气泡")
+    else
+        SetStatus(f.bubbleStatus, "off", zone .. "不是主城，气泡保持原样")
+    end
+
+    f.keywordNote:SetText(#extraList > 0
+        and "正在识别 " .. #extraList .. " 个词：" .. table.concat(extraList, "、")
+        or "例如：裁缝, 炼金")
+
+    EnableToggle(f.checks.cityOnlyBubbles, db.hideBubbles)
+    f.dedupeSlider:SetEnabled(db.dedupe)
+    Paint(f.dedupeLabel, db.dedupe and GREY or DIM)
+    f.rebuildButton:SetEnabled(db.enabled)
+    RefreshStats()
+end
 
 local function RefreshOptions()
-    if not optionsFrame then return end
-    refreshingOptions = true
+    local f = optionsFrame
+    if not (f and f:IsShown()) then return end
     local db = GetDB()
-
-    if optionsFrame.checks then
-        for key, cb in pairs(optionsFrame.checks) do
-            local dbKey = (key == "say") and "includeSay" or key
-            cb:SetChecked(db[dbKey] and true or false)
-        end
-    end
-    if optionsFrame.dedupeBox then
-        optionsFrame.dedupeBox:SetText(tostring(db.dedupeMinutes))
-    end
-    if optionsFrame.keywordBox then
-        optionsFrame.keywordBox:SetText(db.extraKeywords or "")
-    end
-    if optionsFrame.tabNameBox then
-        optionsFrame.tabNameBox:SetText(GetTabName())
-    end
-
-    local frame, id = FindAdWindow()
-    local windowText
-    if not db.enabled then
-        windowText = "|cffb8b8b8过滤已停用：原聊天恢复正常，标签页已清空。|r"
-    elseif frame then
-        windowText = "|cff8fe08f标签页「" .. GetTabName() .. "」已就绪|r（窗口 #"
-            .. tostring(id) .. "）。点击聊天栏上的这个标签即可查看最近的附魔/大水广告。"
-    else
-        windowText = "|cffff8a5b尚未找到「" .. GetTabName() .. "」标签页|r，请点下方「重建标签页」，并确认有空闲聊天窗口。"
-    end
-    if optionsFrame.windowStatus then
-        optionsFrame.windowStatus:SetText(windowText)
-    end
-    if optionsFrame.stats then
-        optionsFrame.stats:SetText("本次运行：归入 |cffffd100" .. sessionStats.moved
-            .. "|r 条 · 广告去重 |cffffd100" .. sessionStats.deduped
-            .. "|r 条 · 普通去重 |cffffd100" .. sessionStats.normalDeduped
-            .. "|r 条 · 精简 |cffffd100" .. sessionStats.simplified .. "|r 条")
-    end
-    if optionsFrame.bubbleZoneStatus then
-        local inCity = IsInMainCity()
-        local zoneText
-        if not db.hideBubbles then
-            zoneText = "|cffb8b8b8气泡拦截已关闭：喊话气泡保持原样。|r"
-        elseif db.cityOnlyBubbles then
-            if inCity then
-                zoneText = "|cff8fe08f当前在主城：气泡拦截生效中。|r"
-            else
-                zoneText = "|cffff8a5b当前不在主城：仅主城屏蔽已开启，气泡暂不处理（聊天栏过滤仍正常）。|r"
-            end
-        else
-            zoneText = "|cff8fe08f仅主城屏蔽已关闭：所有野外地图都会拦截广告气泡。|r"
-        end
-        optionsFrame.bubbleZoneStatus:SetText(zoneText)
-    end
-    refreshingOptions = false
+    for key, toggle in pairs(f.checks) do toggle:SetChecked(db[key]) end
+    f.dedupeSlider:SetValue(db.dedupeMinutes)
+    f.keywordBox:SetText(db.extraKeywords)
+    f.tabNameBox:SetText(GetTabName())
+    Paint(f.tabNameNote, GREY, TAB_NAME_NOTE)
+    Paint(f.clearNote, GREY, CLEAR_NOTE)
+    Paint(f.rebuildNote, GREY, REBUILD_NOTE)
+    RefreshStatus()
 end
 
-local function SaveDedupeMinutes(editBox)
-    local db = GetDB()
-    local value = ClampNumber(editBox:GetText(), 1, 60, db.dedupeMinutes)
-    db.dedupeMinutes = value
-    if not refreshingOptions then editBox:SetText(tostring(value)) end
-    RefreshOptions()
+-- An edit box keeps the keyboard until told otherwise; letting go saves it.
+local function ReleaseKeyboard()
+    optionsFrame.keywordBox:ClearFocus()
+    optionsFrame.tabNameBox:ClearFocus()
 end
 
-local function SaveKeywords(editBox)
+local function SaveKeywords(box)
     local db = GetDB()
-    local text = strtrim(editBox:GetText() or "")
+    local text = strtrim(box:GetText())
+    box:SetText(text)
+    if text == db.extraKeywords then return end
     db.extraKeywords = text
     extraList = Core.ParseKeywords(text)
-    if not refreshingOptions then editBox:SetText(text) end
-    RefreshOptions()
+    RefreshBubbles()
+    RefreshStatus()
 end
 
-local function SaveTabName(editBox)
-    if refreshingOptions then return end
-    ApplyTabName(editBox:GetText(), editBox)
-    RefreshOptions()
+-- A name that cannot be used stays in the box, with the reason below it.
+local function SaveTabName(box)
+    local ok, message = ApplyTabName(box:GetText())
+    if ok then box:SetText(GetTabName()) end
+    Paint(optionsFrame.tabNameNote, not ok and RED or message and GREEN or GREY,
+        message or TAB_NAME_NOTE)
+    RefreshStatus()
+end
+
+local function OnToggleClick(self)
+    local db, on = GetDB(), self:GetChecked() and true or false
+    PlaySound(on and SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON or SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_OFF)
+    ReleaseKeyboard()
+    if self.key == "enabled" then
+        SetEnabled(on, true)
+        self:SetChecked(db.enabled)   -- stays off when the client has no chat filters
+    else
+        db[self.key] = on
+        if self.key == "dedupe" and not on then ClearDedupe() end
+        if self.key == "normalDedupe" and not on then ClearNormalDedupe() end
+        RefreshBubbles()
+    end
+    RefreshStatus()
+end
+
+local function ShowPage(f, key)
+    for name, page in pairs(f.pages) do
+        local current, button = name == key, f.nav[name]
+        page:SetShown(current)
+        button.band:SetShown(current)
+        button:SetNormalFontObject(current and GameFontHighlight or GameFontNormal)
+    end
+end
+
+local function AddText(parent, font, x, y, width, text)
+    local fs = parent:CreateFontString(nil, "ARTWORK", font)
+    fs:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
+    fs:SetWidth(width)
+    fs:SetJustifyH("LEFT")
+    fs:SetText(text or "")
+    return fs
+end
+
+local function AddNote(parent, x, y, width, text)
+    local fs = AddText(parent, "Game13FontShadow", x, y, width, text)
+    fs:SetSpacing(4)
+    Paint(fs, GREY)
+    return fs
+end
+
+local function AddStatus(parent, x, y, width)
+    local status = AddNote(parent, x + 20, y, width - 20)
+    status:SetWordWrap(false)
+    status.icon = parent:CreateTexture(nil, "ARTWORK")
+    status.icon:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y + 2)
+    status.icon:SetSize(16, 16)
+    return status
+end
+
+-- A setting: check box, name and a line about what it does. The whole row can
+-- be clicked. Returns where the next row starts.
+local function AddToggle(f, parent, x, y, width, key, title, note)
+    local toggle = CreateFrame("CheckButton", nil, parent, "MinimalCheckboxTemplate")
+    toggle:SetPoint("TOPLEFT", parent, "TOPLEFT", x + 4, y - 7)
+    toggle:SetHitRectInsets(-4, 34 - width, -7, -8)
+    toggle:SetScript("OnClick", OnToggleClick)
+    toggle.hover = toggle:CreateTexture(nil, "HIGHLIGHT")
+    toggle.hover:SetPoint("TOPLEFT", toggle, "TOPLEFT", -4, 7)
+    toggle.hover:SetSize(width, ROW_HEIGHT)
+    toggle.hover:SetColorTexture(1, 1, 1, 0.08)
+    toggle.title = AddText(toggle, "GameFontNormal", 38, 1, width - 50, title)
+    toggle.note = AddNote(toggle, 38, -18, width - 50, note)
+    toggle.key = key
+    f.checks[key] = toggle
+    return y - ROW_HEIGHT
+end
+
+local function AddEditBox(parent, x, y, width, load, save)
+    local box = CreateFrame("EditBox", nil, parent, "InputBoxTemplate")
+    box:SetPoint("TOPLEFT", parent, "TOPLEFT", x + 5, y)   -- its border starts 5px further left
+    box:SetSize(width - 5, 26)
+    box.Left:SetSize(10, 26)
+    box.Right:SetSize(10, 26)
+    box.Middle:SetHeight(26)
+    box:SetTextInsets(6, 6, 0, 0)
+    box:SetAutoFocus(false)
+    box:SetScript("OnEnterPressed", box.ClearFocus)
+    box:SetScript("OnEscapePressed", function(self)
+        self:SetText(load())
+        self:ClearFocus()
+    end)
+    box:HookScript("OnEditFocusLost", save)
+    return box
+end
+
+local function AddButton(parent, x, y, text, onClick)
+    local button = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+    button:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
+    button:SetSize(116, 26)
+    button:SetText(text)
+    button:SetScript("OnClick", function()
+        ReleaseKeyboard()
+        onClick()
+    end)
+    local note = AddNote(parent, 0, 0, 335)
+    note:ClearAllPoints()
+    note:SetPoint("LEFT", button, "RIGHT", 10, 0)
+    return button, note
+end
+
+local function AddCounter(f, x, label)
+    local number = f:CreateFontString(nil, "ARTWORK", "GameFontHighlightLarge")
+    number:SetPoint("TOP", f, "TOPRIGHT", x, -33)
+    local caption = f:CreateFontString(nil, "ARTWORK", "Game13FontShadow")
+    caption:SetPoint("TOP", f, "TOPRIGHT", x, -54)
+    Paint(caption, GREY, label)
+    return number
+end
+
+-- Returns the page and where its first row starts.
+local function AddPage(f, key, title, note)
+    local button = CreateFrame("Button", nil, f.navigation)
+    button:SetPoint("TOP", f.navigation, "TOP", 0, -8 - 36 * f.pageCount)
+    button:SetSize(136, 32)
+    button.band = button:CreateTexture(nil, "BACKGROUND")
+    button.band:SetAllPoints()
+    button.band:SetAtlas("Options_List_Active")
+    local hover = button:CreateTexture(nil, "HIGHLIGHT")
+    hover:SetAllPoints()
+    hover:SetAtlas("Options_List_Hover")
+    button:SetNormalFontObject(GameFontNormal)
+    button:SetHighlightFontObject(GameFontHighlight)
+    button:SetText(title)
+    button:SetScript("OnClick", function()
+        PlaySound(SOUNDKIT.IG_CHARACTER_INFO_TAB)
+        ReleaseKeyboard()
+        ShowPage(f, key)
+    end)
+
+    local page = CreateFrame("Frame", nil, f.content)
+    page:SetAllPoints()
+    AddText(page, "GameFontHighlightHuge", 12, -12, ROW_WIDTH - 8, title)
+    AddNote(page, 12, -38, ROW_WIDTH - 8, note)
+    local divider = page:CreateTexture(nil, "ARTWORK")
+    divider:SetPoint("TOPLEFT", page, "TOPLEFT", 8, -60)
+    divider:SetSize(ROW_WIDTH, 1)
+    divider:SetAtlas("Options_HorizontalDivider")
+
+    f.nav[key], f.pages[key], f.pageCount = button, page, f.pageCount + 1
+    return page, -68
 end
 
 local function CreateOptionsPanel()
-    local f = CreateFrame("Frame", "AllShutOptionsFrame", UIParent, "BackdropTemplate")
-    f:SetSize(590, 560)
+    local f = CreateFrame("Frame", "AllShutOptionsFrame", UIParent, "DefaultPanelTemplate")
+    f:Hide()
+    f:SetSize(664, 500)
     f:SetPoint("CENTER", UIParent, "CENTER", 0, 30)
     f:SetFrameStrata("DIALOG")
     f:SetToplevel(true)
-    f:SetMovable(true)
+    f:SetClampedToScreen(true)
     f:EnableMouse(true)
+    f:SetMovable(true)
     f:RegisterForDrag("LeftButton")
     f:SetScript("OnDragStart", function(self) self:StartMoving() end)
     f:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
-    f:SetClampedToScreen(true)
-    -- Standard Blizzard dialog material: same background, border and header
-    -- assets used by WoW's built-in dialogs (and by most add-ons).
-    f:SetBackdrop({
-        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-        tile = true, tileSize = 32, edgeSize = 32,
-        insets = { left = 11, right = 12, top = 12, bottom = 11 },
-    })
-    f:SetBackdropColor(0, 0, 0, 1)
-    f:SetBackdropBorderColor(1, 1, 1, 1)
-    f:Hide()
+    f:SetScript("OnMouseDown", ReleaseKeyboard)
+    f:SetScript("OnShow", RefreshOptions)
+    f:SetScript("OnHide", ReleaseKeyboard)
+    f:SetTitle("AllShut 聊天过滤器")
+    table.insert(UISpecialFrames, "AllShutOptionsFrame")   -- Escape closes it
 
-    -- Add once to UISpecialFrames so Escape closes the panel.
-    local found = false
-    if type(UISpecialFrames) == "table" then
-        for i = 1, #UISpecialFrames do
-            if UISpecialFrames[i] == "AllShutOptionsFrame" then found = true; break end
-        end
-        if not found then table.insert(UISpecialFrames, "AllShutOptionsFrame") end
-    end
-
-    local header = f:CreateTexture(nil, "ARTWORK")
-    header:SetTexture("Interface\\DialogFrame\\UI-DialogBox-Header")
-    header:SetSize(300, 64)
-    header:SetPoint("TOP", f, "TOP", 0, 14)
-
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    title:SetPoint("TOP", f, "TOP", 0, -2)
-    title:SetText("AllShut 聊天过滤器")
-    title:SetShadowOffset(1, -1)
-
-    local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
-    close:SetPoint("TOPRIGHT", f, "TOPRIGHT", -6, -6)
+    local close = CreateFrame("Button", nil, f, "UIPanelCloseButtonDefaultAnchors")
     close:SetScript("OnClick", function() f:Hide() end)
 
-    local subtitle = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    subtitle:SetPoint("TOPLEFT", f, "TOPLEFT", 28, -62)
-    subtitle:SetWidth(534)
-    subtitle:SetJustifyH("LEFT")
-    subtitle:SetText("把附魔、大水/开门、开锁和求BUFF的喊话搬到独立标签（名称可自定义），自动去重、精简并拦截主城喊话气泡；"
-        .. "普通聊天里的重复内容、重复喊话也会在原聊天栏内精简。")
-    subtitle:SetTextColor(0.86, 0.86, 0.86)
+    f.navigation = CreateFrame("Frame", nil, f, "InsetFrameTemplate")
+    f.navigation:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -84)
+    f.navigation:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, 10)
+    f.navigation:SetWidth(148)
+    f.content = CreateFrame("Frame", nil, f, "InsetFrameTemplate")
+    f.content:SetPoint("TOPLEFT", f.navigation, "TOPRIGHT", 4, 0)
+    f.content:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -9, 10)
+    f.checks, f.nav, f.pages, f.pageCount = {}, {}, {}, 0
 
-    -- Category tabs: options are split across four pages instead of one long
-    -- column. All controls are created up front so RefreshOptions and tests can
-    -- reach them via f.checks / f.tabNameBox / f.keywordBox / f.dedupeBox.
-    local tabDefs = {
-        { key = "general", label = "常规" },
-        { key = "detect", label = "识别范围" },
-        { key = "clean", label = "去重与精简" },
-        { key = "bubbles", label = "气泡拦截" },
-    }
-    local PAGE_TOP, PAGE_HEIGHT = -138, 230
-    f.checks = {}
-    f.pages = {}
-    f.tabs = {}
-    for i = 1, #tabDefs do
-        local def = tabDefs[i]
-        local page = CreateFrame("Frame", nil, f)
-        page:SetSize(560, PAGE_HEIGHT)
-        page:SetPoint("TOPLEFT", f, "TOPLEFT", 15, PAGE_TOP)
-        page:Hide()
-        f.pages[def.key] = page
-        local btn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-        btn:SetSize(124, 26)
-        btn:SetPoint("TOPLEFT", f, "TOPLEFT", 28 + (i - 1) * 132, -100)
-        btn:SetText(def.label)
-        btn:SetScript("OnClick", function() f.ShowPage(def.key) end)
-        f.tabs[def.key] = btn
-    end
+    local version = AddNote(f.navigation, 0, 0, 120, "版本 " .. C_AddOns.GetAddOnMetadata(addonName, "Version"))
+    version:ClearAllPoints()
+    version:SetPoint("BOTTOM", f.navigation, "BOTTOM", 0, 10)
+    version:SetJustifyH("CENTER")
+    Paint(version, DIM)
 
-    function f.ShowPage(key)
-        if not f.pages[key] then key = "general" end
-        f.activeTab = key
-        for k, page in pairs(f.pages) do
-            if k == key then page:Show() else page:Hide() end
-        end
-        for k, btn in pairs(f.tabs) do
-            local active = (k == key)
-            if type(btn.SetAlpha) == "function" then btn:SetAlpha(active and 1 or 0.7) end
-            if type(btn.SetButtonState) == "function" then
-                pcall(btn.SetButtonState, btn, active and "PUSHED" or "NORMAL")
-            end
-        end
-    end
+    AddToggle(f, f, 12, -30, 380, "enabled", "启用过滤")
+    f.status = AddStatus(f, 54, -55, 330)
+    AddNote(f, 418, -45, 60, "本次运行")
+    f.moved = AddCounter(f, -160, "搬走")
+    f.deduped = AddCounter(f, -100, "去重")
+    f.simplified = AddCounter(f, -40, "精简")
 
-    local function AddCheck(page, yPos, key, label)
-        local cb = CreateFrame("CheckButton", nil, page, "UICheckButtonTemplate")
-        cb:SetSize(26, 26)
-        cb:SetPoint("TOPLEFT", page, "TOPLEFT", 14, yPos)
-        if cb.Text then
-            cb.Text:SetFontObject(GameFontHighlight)
-            cb.Text:SetText(label)
-            local w = cb.Text:GetStringWidth()
-            cb:SetHitRectInsets(0, -w - 10, 0, 0)
-        end
-        cb:SetScript("OnClick", function(self)
-            local db = GetDB()
-            local checked = self:GetChecked() and true or false
-            local dbKey = (key == "say") and "includeSay" or key
-            if key == "enabled" then
-                if db.enabled ~= checked then
-                    db.enabled = checked
-                    ApplyState(true)
-                end
-            else
-                db[dbKey] = checked
-                if key == "dedupe" and not checked then ClearDedupe() end
-                if key == "normalDedupe" and not checked then ClearNormalDedupe() end
-            end
-            RefreshOptions()
-        end)
-        f.checks[key] = cb
-        return yPos - 30
-    end
+    local page, y = AddPage(f, "detect", "识别范围", "勾选的喊话会移到独立标签，不再出现在其他聊天栏")
+    y = AddToggle(f, page, 8, y, ROW_WIDTH, "enchant", "附魔", "附魔师揽活，包括 FM、十字军、法伤治疗等说法")
+    y = AddToggle(f, page, 8, y, ROW_WIDTH, "water", "大水和开门", "法师卖水、面包，开传送门，拉人")
+    y = AddToggle(f, page, 8, y, ROW_WIDTH, "lock", "开锁", "盗贼代开锁、代开箱子")
+    y = AddToggle(f, page, 8, y, ROW_WIDTH, "buffRequest", "求 BUFF", "求耐力、王者、力量祝福等加成")
+    y = AddToggle(f, page, 8, y, ROW_WIDTH, "includeSay", "包括「说」频道", "附近玩家用「说」发的广告也移走")
+    AddText(page, "GameFontNormal", 12, y - 12, 120, "自定义关键词")
+    AddNote(page, 120, y - 13, 360, "用逗号分隔，出现任意一个词就会移走")
+    f.keywordBox = AddEditBox(page, 12, y - 34, ROW_WIDTH - 8,
+        function() return GetDB().extraKeywords end, SaveKeywords)
+    f.keywordBox:SetMaxLetters(200)
+    f.keywordNote = AddNote(page, 12, y - 66, ROW_WIDTH - 8)
+    f.keywordNote:SetWordWrap(false)
 
-    -- 1) 常规：总开关、独立标签名、自定义关键词
-    local page = f.pages.general
-    local y = -4
-    y = AddCheck(page, y, "enabled", "启用过滤（关闭后原聊天恢复原样，独立标签暂停收消息）")
-    y = y - 6
-
-    local tabLabel = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    tabLabel:SetPoint("TOPLEFT", page, "TOPLEFT", 16, y - 4)
-    tabLabel:SetText("独立标签名称：")
-    local tabBox = CreateFrame("EditBox", nil, page, "InputBoxTemplate")
-    tabBox:SetSize(170, 28)
-    tabBox:SetPoint("TOPLEFT", page, "TOPLEFT", 122, y)
-    tabBox:SetAutoFocus(false)
-    tabBox:SetMaxLetters(56)
-    tabBox:SetTextInsets(8, 8, 0, 0)
-    tabBox:SetFontObject(ChatFontNormal)
-    tabBox:SetScript("OnEnterPressed", function(self) SaveTabName(self); self:ClearFocus() end)
-    tabBox:SetScript("OnEditFocusLost", function(self) SaveTabName(self) end)
-    tabBox:SetScript("OnEscapePressed", function(self)
-        self:SetText(GetTabName())
-        self:ClearFocus()
-    end)
-    f.tabNameBox = tabBox
-    local tabHint = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    tabHint:SetPoint("LEFT", tabBox, "RIGHT", 10, 0)
-    tabHint:SetWidth(250)
-    tabHint:SetJustifyH("LEFT")
-    tabHint:SetText("例如「广告」「过滤」，最多约 8 个汉字；回车或点别处保存")
-    tabHint:SetTextColor(0.7, 0.7, 0.7)
-    y = y - 36
-
-    local kwLabel = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    kwLabel:SetPoint("TOPLEFT", page, "TOPLEFT", 16, y)
-    kwLabel:SetText("自定义关键词（可选，逗号分隔；消息里出现任意一个词也会被搬进标签）：")
-    y = y - 24
-    local kwBox = CreateFrame("EditBox", nil, page, "InputBoxTemplate")
-    kwBox:SetSize(528, 28)
-    kwBox:SetPoint("TOPLEFT", page, "TOPLEFT", 16, y)
-    kwBox:SetAutoFocus(false)
-    kwBox:SetMaxLetters(200)
-    kwBox:SetTextInsets(8, 8, 0, 0)
-    kwBox:SetFontObject(ChatFontNormal)
-    kwBox:SetScript("OnEnterPressed", function(self) SaveKeywords(self); self:ClearFocus() end)
-    kwBox:SetScript("OnEditFocusLost", function(self) SaveKeywords(self) end)
-    kwBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-    f.keywordBox = kwBox
-    y = y - 32
-    local kwHint = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    kwHint:SetPoint("TOPLEFT", page, "TOPLEFT", 16, y)
-    kwHint:SetWidth(530)
-    kwHint:SetJustifyH("LEFT")
-    kwHint:SetText("例如想顺便收走裁缝/炼金广告，可填“裁缝, 炼金”。更改后按回车或点一下别处保存。")
-    kwHint:SetTextColor(0.7, 0.7, 0.7)
-
-    -- 2) 识别范围：五类广告识别开关
-    page = f.pages.detect
-    y = -4
-    y = AddCheck(page, y, "enchant", "识别附魔广告（含 FM、十字军、法伤/治疗等简写）")
-    y = AddCheck(page, y, "water", "识别大水 / 开门 / 拉人 / 面包 / 吃喝 / 卖水广告")
-    y = AddCheck(page, y, "lock", "识别开锁广告（如“免费开锁，人在铁桥”“开锁1G”“代开箱”）")
-    y = AddCheck(page, y, "buffRequest", "识别求BUFF喊话（如“求大佬buff”“给个耐力/王者/力量祝福”）")
-    y = AddCheck(page, y, "say", "识别「说」频道（/say）里的广告（如“说：大水开门1G，要的M”也会搬走）")
-    local detectHint = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    detectHint:SetPoint("TOPLEFT", page, "TOPLEFT", 16, y - 6)
-    detectHint:SetText("提示：可用 /allshut check 一段文字 测试某句话会被如何判定。")
-    detectHint:SetTextColor(0.7, 0.7, 0.7)
-
-    -- 3) 去重与精简：广告去重时间、广告精简、普通聊天精简/去重
-    page = f.pages.clean
-    y = -4
-    y = AddCheck(page, y, "dedupe", "去除重复喊话（同一人反复刷同一段广告，只保留第一条）")
-    local ttlY = y + 4
-    local ttlLabel = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    ttlLabel:SetPoint("TOPLEFT", page, "TOPLEFT", 42, ttlY)
-    ttlLabel:SetText("重复判定时间：")
-    local ttlBox = CreateFrame("EditBox", nil, page, "InputBoxTemplate")
-    ttlBox:SetSize(52, 26)
-    ttlBox:SetPoint("LEFT", ttlLabel, "RIGHT", 4, 0)
-    ttlBox:SetAutoFocus(false)
-    ttlBox:SetMaxLetters(2)
-    ttlBox:SetNumeric(true)
-    ttlBox:SetTextInsets(8, 4, 0, 0)
-    ttlBox:SetFontObject(ChatFontNormal)
-    ttlBox:SetScript("OnEnterPressed", function(self) SaveDedupeMinutes(self); self:ClearFocus() end)
-    ttlBox:SetScript("OnEditFocusLost", function(self) SaveDedupeMinutes(self) end)
-    ttlBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-    f.dedupeBox = ttlBox
-    local ttlHint = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    ttlHint:SetPoint("LEFT", ttlBox, "RIGHT", 8, 0)
-    ttlHint:SetText("分钟（1-60）；期间同一人的重复广告只显示一条。")
-    ttlHint:SetTextColor(0.7, 0.7, 0.7)
-    y = ttlY - 34
-    y = AddCheck(page, y, "simplify", "精简重复文字（广告标签页：如“良心附魔，良心附魔，价格美丽”→一条）")
-    y = AddCheck(page, y, "normalClean", "普通聊天也精简重复文字（原聊天栏内合并“黑上……黑上……”这类重复）")
-    y = AddCheck(page, y, "normalDedupe", "普通聊天去除重复喊话（同一人 60 秒内重复同一句只留第一条，短语不误伤）")
-
-    -- 4) 气泡拦截：总开关 + 只在主城屏蔽 + 当前区域状态/说明
-    page = f.pages.bubbles
-    y = -4
-    y = AddCheck(page, y, "hideBubbles", "拦截喊话气泡（被过滤/去重的喊/说不再在角色头顶弹出气泡）")
-    y = AddCheck(page, y, "cityOnlyBubbles", "只在主城屏蔽气泡（默认开启：只在主城拦截，野外/副本不处理以省性能）")
-    local zoneStatus = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    zoneStatus:SetPoint("TOPLEFT", page, "TOPLEFT", 16, y - 4)
-    zoneStatus:SetWidth(528)
-    zoneStatus:SetJustifyH("LEFT")
-    f.bubbleZoneStatus = zoneStatus
-    y = y - 26
-    local bubbleHint = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    bubbleHint:SetPoint("TOPLEFT", page, "TOPLEFT", 16, y)
-    bubbleHint:SetWidth(528)
-    bubbleHint:SetJustifyH("LEFT")
-    bubbleHint:SetText("主城包括：暴风城、铁炉堡、达纳苏斯、埃索达、奥格瑞玛、幽暗城、雷霆崖、银月城、沙塔斯、达拉然、伯拉勒斯、祖达萨、奥利波斯、瓦德拉肯、多恩诺嘉尔等。\n只在主城运行时才扫描/拦截气泡；关闭本项后所有野外地图都会拦截。副本/团本内的 forbidden 气泡始终安全跳过。")
-    bubbleHint:SetTextColor(0.7, 0.7, 0.7)
-
-    f:ShowPage("general")
-
-    -- Status block (always visible on every page)
-    local status = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    status:SetPoint("TOPLEFT", f, "TOPLEFT", 30, -384)
-    status:SetWidth(530)
-    status:SetJustifyH("LEFT")
-    status:SetTextColor(0.86, 0.86, 0.86)
-    f.windowStatus = status
-
-    local stats = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    stats:SetPoint("TOPLEFT", f, "TOPLEFT", 30, -426)
-    stats:SetWidth(530)
-    stats:SetJustifyH("LEFT")
-    f.stats = stats
-
-    local help = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    help:SetPoint("TOPLEFT", f, "TOPLEFT", 30, -448)
-    help:SetWidth(530)
-    help:SetJustifyH("LEFT")
-    help:SetText("命令：/allshut 打开面板 · /allshut on|off 开关 · /allshut clear 清空去重 · /allshut rebuild 重建标签 · /allshut rename 新名 · /allshut bubbles 气泡诊断")
-    help:SetTextColor(0.62, 0.62, 0.62)
-
-    -- Bottom buttons
-    local function AddButton(text, width, x, onClick)
-        local btn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-        btn:SetSize(width, 26)
-        btn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", x, 20)
-        btn:SetText(text)
-        btn:SetScript("OnClick", onClick)
-        return btn
-    end
-    AddButton("重建标签页", 110, 28, function()
-        RebuildAdWindow()
-        RefreshOptions()
-    end)
-    AddButton("清空去重记录", 120, 146, function()
-        ClearDedupeWithMessage()
-        RefreshOptions()
-    end)
-    AddButton("关闭", 90, 472, function() f:Hide() end)
-
-    f:SetScript("OnShow", function()
-        RefreshOptions()
-        if f.stats then
-            local elapsed = 0
-            f:SetScript("OnUpdate", function(self, dt)
-                elapsed = elapsed + dt
-                if elapsed >= 0.5 then
-                    elapsed = 0
-                    if optionsFrame and optionsFrame:IsShown() then
-                        if optionsFrame.stats then
-                            optionsFrame.stats:SetText("本次运行：归入 |cffffd100" .. sessionStats.moved
-                                .. "|r 条 · 广告去重 |cffffd100" .. sessionStats.deduped
-                                .. "|r 条 · 普通去重 |cffffd100" .. sessionStats.normalDeduped
-                                .. "|r 条 · 精简 |cffffd100" .. sessionStats.simplified .. "|r 条")
-                        end
-                    end
-                end
-            end)
-        end
-    end)
-    f:SetScript("OnHide", function(self)
-        self:SetScript("OnUpdate", nil)
+    page, y = AddPage(f, "clean", "去重与精简", "重复的喊话只显示一次，反复的文字合并成一句")
+    AddText(page, "GameFontHighlight", 12, y - 4, ROW_WIDTH, "独立标签里的广告")
+    y = AddToggle(f, page, 8, y - 24, ROW_WIDTH, "dedupe", "隐藏重复广告", "同一个人重复发的广告，只显示第一条")
+    f.dedupeLabel = AddNote(page, 50, y - 7, 100, "多久内算重复")
+    local right = MinimalSliderWithSteppersMixin.Label.Right
+    f.dedupeSlider = CreateFrame("Frame", nil, page, "MinimalSliderWithSteppersTemplate")
+    f.dedupeSlider:SetPoint("TOPLEFT", page, "TOPLEFT", 144, y)
+    f.dedupeSlider:SetSize(230, 28)
+    f.dedupeSlider:Init(GetDB().dedupeMinutes, 1, 60, 59, {
+        [right] = CreateMinimalSliderFormatter(right, function(value)
+            return ClampNumber(value, 1, 60) .. " 分钟"
+        end),
+    })
+    f.dedupeSlider:RegisterCallback(MinimalSliderWithSteppersMixin.Event.OnValueChanged, function(_, value)
+        GetDB().dedupeMinutes = ClampNumber(value, 1, 60)
+    end, f)
+    y = AddToggle(f, page, 8, y - 32, ROW_WIDTH, "simplify", "精简广告文字", "一条广告里反复出现的话，合并成一句")
+    AddText(page, "GameFontHighlight", 12, y - 12, ROW_WIDTH, "普通聊天")
+    y = AddToggle(f, page, 8, y - 32, ROW_WIDTH, "normalDedupe", "隐藏重复喊话",
+        "同一个人 60 秒内说同样的话，只显示第一条；短句不受影响")
+    y = AddToggle(f, page, 8, y, ROW_WIDTH, "normalClean", "精简重复文字", "一条消息里反复出现的话，合并成一句")
+    f.clearButton, f.clearNote = AddButton(page, 12, y - 12, "清空去重记录", function()
+        Paint(f.clearNote, GREEN, ClearHistory())
     end)
 
-    optionsFrame = f
+    page, y = AddPage(f, "bubbles", "喊话气泡", "角色头顶弹出的对话气泡，这里只处理被移走或去重的喊话")
+    y = AddToggle(f, page, 8, y, ROW_WIDTH, "hideBubbles", "隐藏广告气泡", "被移走或去重的喊话，不再在头顶弹出气泡")
+    y = AddToggle(f, page, 8, y, ROW_WIDTH, "cityOnlyBubbles", "只在主城隐藏", "野外不处理，更省性能")
+    AddText(page, "GameFontHighlight", 12, y - 12, ROW_WIDTH, "当前状态")
+    f.bubbleStatus = AddStatus(page, 12, y - 36, ROW_WIDTH - 8)
+    AddNote(page, 12, y - 68, ROW_WIDTH - 8,
+        "主城指暴风城、铁炉堡、达纳苏斯、奥格瑞玛、幽暗城、雷霆崖。\n副本里的气泡受游戏保护，插件无法隐藏。")
+
+    page, y = AddPage(f, "tab", "独立标签", "广告都收在聊天栏的这个标签里")
+    AddText(page, "GameFontNormal", 12, y - 8, ROW_WIDTH, "标签名称")
+    f.tabNameBox = AddEditBox(page, 12, y - 30, 220, GetTabName, SaveTabName)
+    f.tabNameBox:SetMaxBytes(MAX_TAB_NAME_BYTES + 1)
+    f.tabNameNote = AddNote(page, 12, y - 62, ROW_WIDTH - 8)
+    AddText(page, "GameFontHighlight", 12, y - 96, ROW_WIDTH, "标签状态")
+    f.tabStatus = AddStatus(page, 12, y - 119, ROW_WIDTH - 8)
+    f.rebuildButton, f.rebuildNote = AddButton(page, 12, y - 144, "重建标签", function()
+        local ok, message = RebuildAdWindow()
+        Paint(f.rebuildNote, ok and GREEN or RED, message)
+        RefreshStatus()
+    end)
+
+    ShowPage(f, "detect")
     return f
 end
 
 local function ShowOptions()
     if not optionsFrame then
-        local ok, err = pcall(CreateOptionsPanel)
+        local ok, result = pcall(CreateOptionsPanel)
         if not ok then
-            Print("打开设置面板失败：" .. tostring(err))
+            Print("打开设置面板失败：" .. tostring(result))
             return
         end
+        optionsFrame = result
     end
-    if optionsFrame then
-        optionsFrame:Show()
-        RefreshOptions()
-    end
+    optionsFrame:Show()
 end
 
 -------------------------------------------------------------------------------
 -- Slash commands
 -------------------------------------------------------------------------------
 
-local function PrintBubbleDiag()
-    local db = GetDB()
-    Print("气泡扫描：每 0.5 秒一次（缓存帧结构/分类结果/皮肤覆盖层），已运行 "
-        .. tostring(db.diagSweep or 0) .. " 轮"
-        .. "（状态 " .. tostring(db.diagState or "未开始") .. "，空扫描 " .. tostring(db.diagEmptySweeps or 0) .. " 次）")
-    local d = db.diagBubble
-    if type(d) ~= "table" then
-        Print("尚未记录到任何气泡（最近扫描时场上没有可见气泡）。")
-        return
+local function PrintBubbleStatus()
+    local state = "未生效"
+    if BubbleHidingActive() then
+        AdoptNewBubbles()
+        state = "生效中"
+    elseif GetDB().cityOnlyBubbles and not IsInMainCity() then
+        state = "未生效（当前不在主城）"
     end
-    Print("最近一次看到气泡的扫描：api=" .. tostring(d.api) .. " 成功=" .. tostring(d.ok)
-        .. " 列表(false)=" .. tostring(d.countFalse) .. " 列表(true)=" .. tostring(d.countTrue)
-        .. " 采用=" .. tostring(d.count) .. " 隐藏=" .. tostring(d.hid or 0)
-        .. " 跟踪=" .. tostring(d.tracked or 0)
-        .. (d.err and (" 错误=" .. tostring(d.err)) or ""))
-    if type(d.bubbles) == "table" then
-        for i = 1, #d.bubbles do
-            local b = d.bubbles[i]
-            if b.forbidden then
-                Print("  #" .. i .. " forbidden（副本/受限气泡，无法读取）")
-            else
-                Print("  #" .. i .. " 文字=" .. tostring(b.text) .. " | 广告=" .. tostring(b.ad)
-                    .. " 附魔=" .. tostring(b.enc) .. " 大水=" .. tostring(b.wat)
-                    .. " 开锁=" .. tostring(b.lock) .. " 求BUFF=" .. tostring(b.buff)
-                    .. " 子帧=" .. tostring(b.frames) .. " 文本区=" .. tostring(b.fonts)
-                    .. " 外层显示=" .. tostring(b.outerShown)
-                    .. (b.hid and " 已隐藏" or "")
-                    .. (b.restored and " 已恢复为普通气泡" or "")
-                    .. (b.hid and (" hideOk=" .. tostring(b.hideOk)
-                        .. " alpha外=" .. tostring(b.alphaOuter)
-                        .. " alpha子=" .. tostring(b.alphaChild)) or "")
-                    .. (b.hideErr and (" hide错误=" .. tostring(b.hideErr)) or ""))
-            end
+    Print("气泡拦截：" .. state .. "。只在有喊话被隐藏或气泡弹出时检查，平时不扫描。")
+    local known, blanked = 0, 0
+    for outer, bubble in pairs(bubbles) do
+        known = known + 1
+        if bubble.blanked then blanked = blanked + 1 end
+        if not outer:IsForbidden() and (bubble.blanked or outer:IsShown()) then
+            local text = bubble.font:GetText()
+            Print((bubble.blanked and "  已隐藏：" or "  显示中：") .. (IsPlainString(text) and text or "（无法读取）"))
         end
     end
+    Print("已认识 " .. known .. " 个气泡框，其中 " .. blanked .. " 个处于隐藏状态。")
 end
 
 local function HandleSlash(input)
@@ -2514,48 +1660,43 @@ local function HandleSlash(input)
         ShowOptions()
     elseif cmd == "on" then
         SetEnabled(true)
-        if optionsFrame and optionsFrame:IsShown() then RefreshOptions() end
     elseif cmd == "off" then
         SetEnabled(false)
-        if optionsFrame and optionsFrame:IsShown() then RefreshOptions() end
     elseif cmd == "status" then
         PrintStatus()
     elseif cmd == "bubbles" or cmd == "bubble" then
-        PrintBubbleDiag()
+        PrintBubbleStatus()
     elseif cmd == "clear" then
-        ClearDedupeWithMessage()
-        if optionsFrame and optionsFrame:IsShown() then RefreshOptions() end
+        Print(ClearHistory())
     elseif cmd == "rebuild" then
-        RebuildAdWindow()
-        if optionsFrame and optionsFrame:IsShown() then RefreshOptions() end
+        local _, message = RebuildAdWindow()
+        Print(message)
     elseif cmd == "rename" then
         if rest == "" then
             Print("用法：/allshut rename 新的标签名（当前：「" .. GetTabName() .. "」）")
         else
-            local ok = ApplyTabName(rest, optionsFrame and optionsFrame.tabNameBox or nil)
-            if ok and optionsFrame and optionsFrame:IsShown() then RefreshOptions() end
+            local ok, message = ApplyTabName(rest)
+            if message then Print(ok and message or "标签名未修改：" .. message) end
         end
     elseif cmd == "check" then
         if rest == "" then
             Print("用法：/allshut check 一段聊天内容")
             return
         end
-        local info = Core.Classify(rest, CurrentClassifyOpts())
+        local info = ClassifyText(rest)
         local cats = {}
         if info.custom then cats[#cats + 1] = "自定义" end
         if info.enchant then cats[#cats + 1] = "附魔" end
         if info.water then cats[#cats + 1] = "大水" end
         if info.lock then cats[#cats + 1] = "开锁" end
         if info.buff then cats[#cats + 1] = "求BUFF" end
-        local verdict = info.ad and ("是广告 [" .. table.concat(cats, "+") .. "]") or "不是广告"
-        Print("判定：" .. verdict .. "（附魔分 " .. info.escore .. "，大水 " .. info.wscore .. "）")
-        if info.ad then
-            local display = Core.Normalize(rest)
-            Print("精简后：" .. display)
-        end
+        Print("判定：" .. (info.ad and ("是广告 [" .. table.concat(cats, "+") .. "]") or "不是广告")
+            .. "（附魔分 " .. info.escore .. "，大水 " .. info.wscore .. "）")
+        if info.ad then Print("精简后：" .. Core.Normalize(rest)) end
     else
         Print("未知命令。用法：/allshut [on|off|status|clear|rebuild|rename 新名|check 文本|bubbles]")
     end
+    RefreshOptions()   -- in case the panel is open
 end
 
 -- /allshut is the new primary command; /adtidy and /fmds stay as legacy
@@ -2576,6 +1717,7 @@ eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 eventFrame:RegisterEvent("CHAT_MSG_CHANNEL_NOTICE")
 eventFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 eventFrame:RegisterEvent("UPDATE_CHAT_WINDOWS")
+eventFrame:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
 
 local function ScheduleSync(delay)
     if C_Timer and C_Timer.After then
@@ -2627,10 +1769,17 @@ local function QueueWindowRebind()
     C_Timer.After(0.2, function()
         windowRebindPending = false
         if filtersRegistered then RebindAdWindow() end
+        RefreshStatus()
     end)
 end
 
-eventFrame:SetScript("OnEvent", function(self, event, arg1)
+local function SetChatLocked(locked)
+    chatLocked = locked
+    UpdateListening()
+    RefreshStatus()
+end
+
+eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
     if event == "ADDON_LOADED" then
         if arg1 ~= addonName then return end
         InitDB()
@@ -2642,16 +1791,30 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1)
         ScheduleSync(2.5)
     elseif event == "PLAYER_ENTERING_WORLD" then
         if dbReady then
+            SetChatLocked(C_ChatInfo.InChatMessagingLockdown())
             ScheduleSync(1.0)
             ScheduleSync(3.0)
-            if filtersRegistered then QueueWindowRebind() end
+            if filtersRegistered then
+                QueueWindowRebind()
+                RefreshBubbles()
+            end
         end
     elseif event == "CHAT_MSG_CHANNEL_NOTICE" then
         if filtersRegistered then QueueChannelSync() end
     elseif event == "ZONE_CHANGED_NEW_AREA" then
-        if filtersRegistered then ScheduleSync(1.0) end
+        if filtersRegistered then
+            ScheduleSync(1.0)
+            RefreshBubbles()
+        end
+        RefreshStatus()
     elseif event == "UPDATE_CHAT_WINDOWS" then
         adCacheDirty = true
+        UpdateListening()   -- every chat frame has just registered its /say and /yell again
         if filtersRegistered then QueueWindowRebind() end
+    elseif event == "ADDON_RESTRICTION_STATE_CHANGED" then
+        -- Sent before a restriction starts and after it has ended.
+        if arg1 == Enum.AddOnRestrictionType.Chat then
+            SetChatLocked(arg2 ~= Enum.AddOnRestrictionState.Inactive)
+        end
     end
 end)
