@@ -214,6 +214,7 @@ do
         { "CHAT_MSG_YELL", "1G 求一个 帐篷大佬", "采花丶贼 丶丶" },
         { "CHAT_MSG_CHANNEL", "暗矛节日 欺软怕硬队 一波流 懂的M", "牛富贵 划船不用急" },
         { "CHAT_MSG_CHANNEL", "休闲工会《烬殇墟》招人，会内气氛和谐，欢迎萌新", "牧虱 点绛唇" },
+        { "CHAT_MSG_CHANNEL", "深穴1-8装备50/100起（烂的装备团长50回收），来附魔合剂药剂拉满的ZQS，ND=2", "路人 丙" },
     }
     for _, case in ipairs(normal) do
         local event, text, sender = case[1], case[2], case[3]
@@ -1150,7 +1151,9 @@ do
     check(HasPrinted("判定：是广告 [附魔]"), "/allshut check classifies an ad")
     check(HasPrinted("精简后：只附魔65法伤，价格美丽，要的M"), "/allshut check prints cleaned text")
     RunSlash("check 感谢你的BUFF")
-    check(HasPrinted("判定：不是广告"), "/allshut check rejects normal chat")
+    check(HasPrinted("判定：不是广告（"), "/allshut check rejects normal chat")
+    RunSlash("check MC金团 来附魔药水齐的奶 M我")
+    check(HasPrinted("判定：不是广告，是组队或招人消息"), "/allshut check explains why a recruiting line stays")
     RunSlash("clear")
     check(HasPrinted("已清空去重记录"), "/allshut clear works")
     -- After clearing, the same ad should show again.

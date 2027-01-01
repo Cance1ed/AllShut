@@ -1,5 +1,21 @@
 # AllShut 更新日志 / Changelog
 
+## 1.8.1 — 2027-01-01
+
+### 中文
+
+- 修复招人消息被当成广告搬走的问题。例如 `来附魔合剂药剂拉满的ZQS，ND=2` 里的「附魔」是对来人的要求，不是在卖附魔，现在会留在原来的聊天栏；提到大水、开门、开锁的招人消息也一样。
+- 修复闲聊里提到附魔就被搬走的问题，例如 `附魔来个链接`、`头附魔`、`找人附魔就行`。现在除了「附魔」或「FM」，同一句里还要有价格、联系方式、营业用语或具体的附魔（如 `65法伤`）才算广告。只写「附魔」两个字的喊话会留在原来的聊天栏。
+- `卖水的呢`、`附魔的人在哪` 这类提问不再被搬走。
+- `/allshut check 一段文字` 会写明某句话是不是因为在组队或招人而留下。
+
+### English
+
+- Fixed recruiting messages being moved as ads. When a raid leader looks for players with enchants and flasks, 附魔 describes the players and is not a service for sale, so the message now stays in your normal tabs. The same goes for recruiting messages that mention mage water, portals or lockpicking.
+- Fixed plain chat being moved just for mentioning enchanting, such as `附魔来个链接` (asking for a link). Besides 附魔 or FM, a message now needs a price, a contact, a shop phrase or the enchants on offer (such as `65法伤`) to count as an ad. A shout that says nothing but 附魔 stays in your normal tabs.
+- Questions such as `卖水的呢` and `附魔的人在哪` (asking where the sellers are) are no longer moved.
+- `/allshut check <text>` now says when a message stays because it is looking for players.
+
 ## 1.8.0 — 2027-01-01
 
 ### 中文

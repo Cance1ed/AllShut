@@ -1690,7 +1690,8 @@ local function HandleSlash(input)
         if info.water then cats[#cats + 1] = "大水" end
         if info.lock then cats[#cats + 1] = "开锁" end
         if info.buff then cats[#cats + 1] = "求BUFF" end
-        Print("判定：" .. (info.ad and ("是广告 [" .. table.concat(cats, "+") .. "]") or "不是广告")
+        Print("判定：" .. (info.ad and ("是广告 [" .. table.concat(cats, "+") .. "]")
+            or info.recruit and "不是广告，是组队或招人消息" or "不是广告")
             .. "（附魔分 " .. info.escore .. "，大水 " .. info.wscore .. "）")
         if info.ad then Print("精简后：" .. Core.Normalize(rest)) end
     else

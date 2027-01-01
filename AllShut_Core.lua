@@ -142,7 +142,7 @@ local ENCHANT_EFFECT_TERMS = {
     "全抗", "火抗", "冰抗", "自然抗", "奥抗", "暗抗", "潜行", "闪避", "躲闪",
     "精准", "吸血", "骑乘", "坐骑", "剥皮", "采矿", "采药", "钓鱼",
     "锻造", "裁缝", "制皮", "工程", "炼金", "急救", "耐力", "智力",
-    "精神", "力量", "敏捷", "属性",
+    "精神", "力量", "敏捷", "属性", "灼热", "烈焰",
 }
 
 local SPELL_POWER_TERMS = { "法强", "法伤", "法术强度" }
@@ -198,7 +198,7 @@ local CHAT_LIKE_PATTERNS = {
     "啥价", "什么价", "几g", "吗？", "吗%?", "吗$", "划算", "好用吗",
     "有人", "谁能", "帮我", "帮忙", "找个", "求个", "求人", "谁会", "谁卖",
     "哪儿有", "哪里有", "什么", "^%s*求", "在哪", "哪学", "哪里学",
-    "多少级", "几级", "怎么学", "怎么练",
+    "多少级", "几级", "怎么学", "怎么练", "呢？", "呢%?", "呢$",
 }
 
 -- "收材料 / 收装备 / 高价收" posts are buyers, not service ads (unless the
@@ -227,6 +227,12 @@ local SHOP_CUES = {
     "接单", "欢迎咨询", "扰频", "滴滴", "密我", "私聊", "私我",
     "秒做", "秒附", "秒开", "在线营业", "在线接单", "在线秒", "在线代工",
     "在线附魔", "在线等老板",
+}
+
+-- More signs that 附魔 or FM is on offer, next to the cues above and a price.
+local OFFER_TERMS = {
+    "出售", "低价", "现货", "上门", "活人", "服务", "承接", "全图纸", "图纸全",
+    "毕业附魔", "来图来料", "随叫随到", "要的来", "要的组", "要的加", "找我", "mm",
 }
 
 -- Lockpicking / chest-opening services.
@@ -287,6 +293,54 @@ local GROUP_ROLES_ANCHORED = Anchored({
     "[tnd]$", "[tnd][^a-z0-9]",
 })
 
+-- Raid recruiting. Leaders ask for enchants, flasks or a mage with water
+-- ("来附魔合剂药剂拉满的ZQS，ND=2"), so the line holds the same words as an ad.
+-- These words settle it on their own:
+local RECRUIT_TERMS = {
+    "招收", "招募", "招人", "招新", "特招", "急招", "收人", "欢迎加入",
+    "求组", "求团", "找团", "找队",
+}
+-- ... and so does calling for a class or role, in Chinese or in shorthand.
+local CALL_VERBS = { "来", "补", "缺", "差", "招" }
+local CALL_COUNTERS = Anchored({
+    "一个", "两个", "俩", "几个", "个", "名", "位",
+})
+local CALL_ROLES_ANCHORED = Anchored({
+    "治疗", "奶", "坦", "输出", "近战", "远程", "法师", "法爷", "牧师", "暗牧",
+    "神牧", "术士", "猎人", "盗贼", "战士", "防战", "狂暴", "骑士", "圣骑",
+    "防骑", "惩戒", "小德", "德鲁伊", "熊", "鸟德", "猫德", "萨满", "增强", "元素",
+})
+local MAGE_GOODS_ANCHORED = Anchored({ "法师水", "法师门", "法师面包" })
+local SENTENCE_ENDS = { "，", "。", "；", "！", "？", ",", ";", "!", "?" }
+local ROLE_SHORTHAND = {}
+for word in strgmatch("dps mt ot zs fz kbz qs fq cjq nq zqs sm ns yss dz lr fs ss "
+    .. "ms am xd xt yd", "%a+") do
+    ROLE_SHORTHAND[word] = true
+end
+
+-- Raid talk. An ad can hold one of these as well ("海山门口大水1G"), so it
+-- takes two. Places and demands on the players count once each.
+local RAID_PLACES = {
+    "深穴", "海山", "海加尔", "奥妮", "黑龙", "黑上", "黑下", "黑石塔", "黑翼",
+    "祖格", "安其拉", "纳克", "熔火", "斯坦索姆", "通灵", "厄运", "神庙", "深渊",
+    "bwl", "taq", "naxx", "stsm",
+}
+local RAID_PLACES_SHORT = { "%f[a-z]mc%f[^a-z]", "%f[a-z]zu?g%f[^a-z]" }
+local RAID_DEMANDS = {
+    "附魔合剂", "合剂附魔", "附魔药", "附魔齐", "附魔拉满", "附魔毕业",
+    "fm药", "fm合剂", "fm齐",
+}
+local RAID_TERMS = {
+    "g团", "金团", "roll团", "r团", "aa团", "固定团", "团长", "开团", "组团",
+    "开组", "任务队", "来老板", "来打工", "尾王", "地板", "散件", "起拍", "开荒",
+    "速推", "全通", "速刷", "速通", "新cd", "装等", "听指挥",
+}
+-- Goods for sale mean an ad after all ("MC开荒必备，头腿毕业附魔，低价出售").
+local SALE_TERMS = {
+    "出售", "低价", "代工", "现货", "必备", "价格", "优惠", "便宜", "良心",
+    "真人", "活人", "专业", "接单", "图纸", "上门",
+}
+
 -------------------------------------------------------------------------------
 -- Classification
 -------------------------------------------------------------------------------
@@ -323,11 +377,13 @@ local function HasTrailingM(s)
     return prev < 97 or prev > 122
 end
 
--- "人在桥头" / "人在铁炉堡" is a shop cue; "有人在铁炉堡开门吗？" is not.
+-- "人在桥头" / "人在铁炉堡" is a shop cue; "有人在铁炉堡开门吗？" and
+-- "附魔的人在哪" are not.
 local function HasRenZai(s)
     local a = strfind(s, "人在", 1, true)
     while a do
-        if a <= 3 or not (strfind(s, "^有", a - 3) or strfind(s, "^没", a - 3)) then
+        if not strfind(s, "^哪", a + 6)
+            and (a <= 3 or not (strfind(s, "^有", a - 3) or strfind(s, "^没", a - 3))) then
             return true
         end
         a = strfind(s, "人在", a + 1, true)
@@ -422,9 +478,118 @@ local function CountNumericUnits(s, cap)
     return n
 end
 
-local function EnchantScore(s, explicitEnchant, explicitBusiness, business)
+-- Players still missing: "4=1", "ND=2", "来T N D =3", "4等1". "FM=5G" and
+-- "1G=6组" are prices.
+local OPEN_SLOTS = "[a-z%d]%s*=%s*[1-3]?%d%f[^%d]"
+local OPEN_SLOTS_SPOKEN = { "%d等%d", "%d缺%d", "%d差%d" }
+
+local function HasOpenSlots(s)
+    if hasAnyPattern(s, OPEN_SLOTS_SPOKEN) then return true end
+    local from, to = strfind(s, OPEN_SLOTS)
+    while from do
+        local price = strfind(s, "^g", from) or strfind(s, "^%.%d", to + 1)
+            or (strfind(s, "^%s*g", to + 1) and not strfind(s, "^%s*g团", to + 1))
+            or (strfind(s, "^%s*金", to + 1) and not strfind(s, "^%s*金团", to + 1))
+        if not price then return true end
+        from, to = strfind(s, OPEN_SLOTS, to + 1)
+    end
+    return false
+end
+
+-- The last byte of the class or role that starts at pos, or nil.
+local function ReadRole(s, pos)
+    local _, stop = strfind(s, "^[a-z]+", pos)
+    if stop then
+        -- "T", "N", "TND", but not the T of "T0.5" and not "dd" / "d我", which
+        -- is how shops spell 滴滴.
+        if strfind(s, "^[tnd]+%f[^a-z%d]", pos) and not strfind(s, "^dd", pos)
+            and not strfind(s, "^我", stop + 1) then
+            return stop
+        end
+        return ROLE_SHORTHAND[strsub(s, pos, stop)] and stop
+    end
+    if hasAnyPattern(s, MAGE_GOODS_ANCHORED, pos) then return nil end
+    for i = 1, #CALL_ROLES_ANCHORED do
+        _, stop = strfind(s, CALL_ROLES_ANCHORED[i], pos)
+        if stop then return stop end
+    end
+end
+
+-- Is a class or role next? After a space it has to stand alone or in a list
+-- ("来 T奶DPS"): in "快来 FS开门1G" it is the seller. (Chinese characters start
+-- with the bytes 228-233.)
+local function RoleFollows(s, pos)
+    local word = strfind(s, "%S", pos)
+    local stop = word and ReadRole(s, word)
+    return stop and (word == pos or ReadRole(s, stop + 1)
+        or not strfind(s, "^[a-z\228-\233]", stop + 1))
+end
+
+-- A short description that ends in a class or role: "附魔药剂拉满的ZQS",
+-- "会开锁的DZ", "附魔齐全DPS".
+local function DescribesRole(s, pos)
+    local last = pos + 48
+    for i = 1, #SENTENCE_ENDS do
+        last = mathmin(last, strfind(s, SENTENCE_ENDS[i], pos, true) or last)
+    end
+    local at = strfind(s, "的", pos, true)
+    while at and at < last do
+        if RoleFollows(s, at + 3) then return true end
+        at = strfind(s, "的", at + 3, true)
+    end
+
+    -- Without 的 it has to be one word. "来铁桥找FS" is about the seller again.
+    last = mathmin(last, strfind(s, "%s", pos) or last, strfind(s, "找", pos, true) or last)
+    local head, tail = strfind(s, "[a-z]+", pos)
+    while head and head < last do
+        if ReadRole(s, head) then return true end
+        head, tail = strfind(s, "[a-z]+", tail + 1)
+    end
+    return false
+end
+
+-- "来T", "补1个奶", "来 N DPS", "来附魔药剂拉满的ZQS".
+local function CallsForRole(s)
+    for i = 1, #CALL_VERBS do
+        local from, to = strfind(s, CALL_VERBS[i], 1, true)
+        while from do
+            local _, stop = strfind(s, "^%s*%d%d?", to + 1)
+            local pos = (stop or to) + 1
+            for k = 1, #CALL_COUNTERS do
+                _, stop = strfind(s, CALL_COUNTERS[k], pos)
+                if stop then
+                    pos = stop + 1
+                    break
+                end
+            end
+            -- "需要的来 FS 开门1G": 来 ends that sentence, so only "...的来T" counts.
+            if from > 3 and strfind(s, "^的", from - 3) then
+                if ReadRole(s, pos) then return true end
+            elseif RoleFollows(s, pos) or DescribesRole(s, pos) then
+                return true
+            end
+            from, to = strfind(s, CALL_VERBS[i], to + 1, true)
+        end
+    end
+    return false
+end
+
+local function IsRaidTalk(s)
+    if CountNumericUnits(s, 2) >= 2 or hasAny(s, SALE_TERMS) then return false end
+    local hits = countTerms(s, RAID_TERMS, 2)
+    if hasAny(s, RAID_PLACES) or hasAnyPattern(s, RAID_PLACES_SHORT) then hits = hits + 1 end
+    if hasAny(s, RAID_DEMANDS) then hits = hits + 1 end
+    if strfind(s, "装备%d") then hits = hits + 1 end
+    return hits >= 2
+end
+
+-- Is this line looking for players?
+local function IsRecruiting(s)
+    return HasOpenSlots(s) or hasAny(s, RECRUIT_TERMS) or CallsForRole(s) or IsRaidTalk(s)
+end
+
+local function EnchantScore(s, explicitEnchant, explicitBusiness, business, cued)
     local score = 0
-    if explicitEnchant then score = score + 7 end
     if explicitBusiness then score = score + 5 end
     if strfind(s, "十字军", 1, true) then score = score + 4 end
 
@@ -449,6 +614,13 @@ local function EnchantScore(s, explicitEnchant, explicitBusiness, business)
     -- "十字军16G 价格优惠 要的M". A shop cue plus concrete enchant
     -- shorthand is enough to separate these from ordinary trade chatter.
     if business and (nums > 0 or hasAny(s, SIGNATURE_TERMS)) then score = score + 5 end
+
+    -- People also say 附魔 and FM in plain chat ("附魔来个链接"). The word only
+    -- counts next to a price, a contact, a shop phrase or an enchant's number.
+    if explicitEnchant then
+        local offered = cued or nums > 0 or hasAny(s, OFFER_TERMS)
+        score = score + (offered and 7 or 1)
+    end
     return score
 end
 
@@ -498,12 +670,12 @@ local NO_OPTIONS = {}
 --                extraList={...}, extraKeywords="a,b" }
 -- @param info  optional result table to fill again instead of a new one
 -- @return { ad=bool, enchant=bool, water=bool, lock=bool, buff=bool,
---           custom=bool, escore=number, wscore=number }
+--           custom=bool, recruit=bool, escore=number, wscore=number }
 function Core.Classify(msg, opts, info)
     opts = opts or NO_OPTIONS
     info = info or {}
     info.ad, info.enchant, info.water, info.lock = false, false, false, false
-    info.buff, info.custom, info.escore, info.wscore = false, false, 0, 0
+    info.buff, info.custom, info.recruit, info.escore, info.wscore = false, false, false, 0, 0
     if type(msg) ~= "string" or msg == "" then return info end
 
     local s = MatchText(msg)
@@ -535,6 +707,7 @@ function Core.Classify(msg, opts, info)
     --    not service ads. Keep them unless a clear service marker is present.
     if not (explicitEnchant or strongWater or bareWaterPrice or explicitBusiness)
         and IsGroupLike(s) then
+        info.recruit = true
         return info
     end
 
@@ -552,7 +725,7 @@ function Core.Classify(msg, opts, info)
 
     -- 5. Category scores.
     if opts.enchant ~= false then
-        info.escore = EnchantScore(s, explicitEnchant, explicitBusiness, business)
+        info.escore = EnchantScore(s, explicitEnchant, explicitBusiness, business, cued)
         info.enchant = info.escore >= 6
     end
     if opts.water ~= false then
@@ -561,6 +734,13 @@ function Core.Classify(msg, opts, info)
     end
     info.lock = lockHit
     info.buff = buffHit
+
+    -- 6. In a line that looks for players, 附魔, 大水 or 开锁 is what they should
+    --    bring along, not a service.
+    if (info.enchant or info.water or lockHit) and not (buffHit or explicitBusiness)
+        and IsRecruiting(s) then
+        info.enchant, info.water, info.lock, info.recruit = false, false, false, true
+    end
     info.ad = info.custom or info.enchant or info.water or info.lock or info.buff
     return info
 end
