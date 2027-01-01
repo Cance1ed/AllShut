@@ -1,0 +1,13 @@
+## Interface: 16001
+## Title: AllShut
+## Title-zhCN: |cffe6b422AllShut|r 聊天过滤器
+## Notes: Moves enchanter / mage-water / lockpicking / buff-request shouts into a custom-named chat tab, removes duplicate shouts and collapses repeated text in ordinary chat too.
+## Notes-zhCN: 把附魔、大水/开门、开锁和求BUFF喊话搬到可自定义名称的独立聊天标签；自动去重并精简重复文字，普通聊天的重复内容也在原聊天栏内精简（保留可点击链接）；默认只在主城拦截喊话气泡（含皮肤插件气泡、引擎重显与缓存优化的低频兜底扫描），主城外不运行气泡扫描以节省性能；设置面板按功能分为四个分类页。
+## Author: AllShut
+## Version: 1.7.0
+## SavedVariables: AllShutDB
+## X-Category: Chat
+## DefaultState: enabled
+
+AllShut_Core.lua
+AllShut.lua

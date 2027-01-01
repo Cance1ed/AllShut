@@ -1,0 +1,24 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Lua runtime for tests
+        run: npm install --no-save fengari-node-cli
+      - name: Run Lua specs
+        run: node tests/run_tests.js
+      - name: Package preflight
+        run: node tools/package_release.js --check
