@@ -31,6 +31,7 @@ AllShut 是面向《魔兽世界：无限》（WoW Forever，Interface 16001）�
 
 - GitHub：https://github.com/Cance1ed/AllShut
 - CurseForge：https://www.curseforge.com/wow/addons/allshut
+- 新手盒子：https://www.wclbox.com/games/1/PluginItem/51635
 
 ## 许可
 

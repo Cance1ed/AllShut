@@ -13,10 +13,20 @@
 用户要求发布 AllShut 时，默认同时发布到以下平台（除非当次明确指定其他范围）：
 
 - GitHub 仓库 `Cance1ed/AllShut`：推送 `main`、版本标签 `vX.Y.Z` 和带 `AllShut-X.Y.Z.zip` 安装包的正式 Release。
-- CurseForge 项目 `AllShut`（游戏 World of Warcraft，Flavor `Forever`，游戏版本 `1.60.1`）。
-- 新手盒子项目 `AllShut`（创作者平台 `creator.newbeebox.com`，游戏「魔兽世界：无限」，内容类型插件）。
+- CurseForge 项目 `AllShut`，项目 ID `1926440`（游戏 World of Warcraft，Flavor `Forever`，游戏版本 `1.60.1`）。
+- 新手盒子项目 `AllShut`，插件 ID `51635`（https://www.wclbox.com/games/1/PluginItem/51635 ，游戏「魔兽世界：无限」，内容类型插件，分类「聊天」ID 1001）。
 
 三个平台使用相同的插件版本、游戏版本、插件内容和中英双语更新日志。发版后逐个平台核对版本记录；如果新手盒子已从 CurseForge 同步本版，核对文件并补齐双语版本日志，避免重复上传。
+
+### 发布凭据与自动化
+
+- CurseForge 上传 API 令牌（`ALLSET_CURSEFORGE_UPLOAD_TOKEN`）和新手盒子 CLI 令牌（`ALLSET_NEWBEEBOX_CLI_TOKEN`）以 GitHub Actions Secrets 的形式保存在 `Cance1ed/AllSet` 仓库中（值不可读取，但该仓库的 workflow 可以使用）。
+- 因此 AllShut 的统一发布工作流位于 `Cance1ed/AllSet` 仓库的 `.github/workflows/allshut-release.yml`（`workflow_dispatch`）：
+  - `setup_only=true` + `create_newbeebox=true`：仅检查/创建新手盒子项目，不上传版本（本次已创建 ID `51635`）。
+  - `setup_only=false`：从 `Cance1ed/AllShut` 的 `vX.Y.Z` 标签与 Release 资产校验 ZIP 后，用 CurseForge API 上传 `AllShut-X.Y.Z.zip`，并用 `@newbeebox/newbeebox-creator-center-cli@0.1.29` 的 `ncc wow addons push` 上传到新手盒子 ID `51635`，版本名 `AllShut vX.Y.Z`，适配 `1.60.1`，更新日志取 `CHANGELOG.md` 对应段落。
+- 触发方式（需有 `Cance1ed/AllSet` 仓库权限的 GitHub 令牌/gh 登录）：
+  `gh workflow run allshut-release.yml --repo Cance1ed/AllSet -f version=X.Y.Z -f request_id=allshut-X.Y.Z-publish -f setup_only=false -f newbeebox_id=51635`
+- 发布前先在 AllShut 本地完成：更新 `AllShut.toc` 版本号和 `CHANGELOG.md`；运行 `node tests/run_tests.js` 与 `node tools/package_release.js --check`；提交并推送 `main`；打标签 `vX.Y.Z`；创建 GitHub Release 并附上 `AllShut-X.Y.Z.zip`（该 ZIP 必须与标签内容一致，工作流会逐文件 `cmp` 校验）。
 
 ## 打包
 

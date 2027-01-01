@@ -19,6 +19,7 @@ AllShut is a chat-filtering addon for **World of Warcraft: Forever** (`Interface
 
 - GitHub: https://github.com/Cance1ed/AllShut
 - CurseForge: https://www.curseforge.com/wow/addons/allshut
+- 新手盒子 (NewBeeBox): https://www.wclbox.com/games/1/PluginItem/51635
 
 ---
 
