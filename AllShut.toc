@@ -4,7 +4,7 @@
 ## Notes: Moves enchanter / mage-water / lockpicking / buff-request shouts into a custom-named chat tab, removes duplicate shouts, collapses repeated text in ordinary chat too and hides the matching chat bubbles in main cities. Type /allshut for options.
 ## Notes-zhCN: 把附魔、大水/开门、开锁和求BUFF喊话搬到可自定义名称的独立聊天标签；自动去重并精简重复文字，普通聊天的重复内容也在原聊天栏内精简（保留可点击链接）；默认在主城隐藏这些喊话的头顶气泡。输入 /allshut 打开设置。
 ## Author: AllShut
-## Version: 1.8.1
+## Version: 1.8.2
 ## SavedVariables: AllShutDB
 ## X-Category: Chat
 ## DefaultState: enabled

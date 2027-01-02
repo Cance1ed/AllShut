@@ -1,5 +1,17 @@
 # AllShut 更新日志 / Changelog
 
+## 1.8.2 — 2027-01-02
+
+### 中文
+
+- 修复附魔店顺带收东西时，整条广告都被当成收货消息放过的问题，例如 `真人附魔 十字军17G … 回收各种箱`、`… 另高价收箱子~今日十字军15G`，聊天栏和头顶气泡都会留着。现在会先拿掉「收」的那一句，再看剩下的内容是不是广告；卖水、开门、开锁的也一样。真正收货的消息仍留在原来的聊天栏，包括收附魔材料、图纸和带附魔装备的。
+- 修复带 `{rt6}`、`{星形}`、`{金币}` 这类图标的重复喊话，在聊天栏里去掉了、头顶气泡却还留着的问题。精简广告文字时，这些图标现在和 `{圆形}` 一样变成逗号。
+
+### English
+
+- Fixed ads of shops that also buy something being left alone entirely, bubble included. `真人附魔 十字军17G … 回收各种箱` (an enchanter who also buys chests) counted as a buyer's message. The purchase is now set aside and the rest of the message decides; the same goes for mage water, portals and lockpicking. Genuine buyers stay in your normal tabs, including those looking for enchanting materials, recipes or enchanted gear.
+- Fixed the bubble of a repeated shout staying up when the text had an icon such as `{rt6}`, `{星形}` or `{金币}`. In shortened ads these icons now turn into commas, as `{圆形}` already did.
+
 ## 1.8.1 — 2027-01-01
 
 ### 中文

@@ -220,6 +220,22 @@ local AD_CASES = {
     { "海山门口附魔自带材料 要的M", "enchant" },
     { "免费开锁 人在深穴门口", "lock" },
     { "来个MS给个耐力", "buff" },
+    -- Shops that buy something on the side. The first two are real yells that
+    -- used to stay in chat, and so did their bubbles.
+    { "~纯手工~附魔~可定制搭配，声望附魔齐全。法师传送上门附魔~送吃喝送门~祝各位游戏愉快，天天见紫{圆形}不附魔也送吃喝~新手答疑~《喵喵附魔》另高价收箱子~今日十字军15G!!!", "enchant" },
+    { "真人附魔/代工 十字军17G/复灼热4G/启示恢复洞察胸10智10耐-腕65法伤100G 手10敏15力5药矿10剥皮 1速-鞋7耐7敏8移速，25敏44G15敏4属性44G/16法伤9智9力9防等-盾9耐-披风5敏5抗70护甲-副手项链回收各种箱", "enchant" },
+    { "附魔 人在铁桥 高价收箱子", "enchant" },
+    { "附魔 人在铁桥，高价收[永恒宝箱]", "enchant" },
+    { "代工附魔，全图纸，同时收购附魔材料", "enchant" },
+    { "附魔十字军15G，另高价收大棱光", "enchant" },
+    { "[附魔: 附魔武器 - 十字军]16G，收购附魔材料", "enchant" },
+    { "附魔65法伤100G 十字军15G 高价收 箱子", "enchant" },
+    { "纯手工附魔 十字军15G，高价收箱子，有多少收多少", "enchant" },
+    { "高价收箱子~纯手工附魔~今日十字军15G", "enchant" },
+    { "收各种箱子~附魔：十字军15G，65法伤100G，胸10智，手10敏", "enchant" },
+    { "【高价收箱子】【附魔】十字军15G", "enchant" },
+    { "法师开门1G 吃喝免费，高价收符文布", "water" },
+    { "开锁1G，高价收箱子", "lock" },
 }
 
 for _, case in ipairs(AD_CASES) do
@@ -374,6 +390,21 @@ local NON_AD_CASES = {
     "黑上ROLL团 附魔蓝装即可 来的MM",
     "海山固定团，附魔必须有，今晚8点",
     "团长附魔免费 装备50起",
+    -- Buyers who name enchants or services. The first two are real lines.
+    "收个头腿8法伤FM",
+    "长期收各种宝箱 强化钢质 40银 秘银80G银 瑟银2G 永恒宝箱2.5G+有偿开锁50Y 有偿开锁50Y+",
+    "附魔材料 大棱光5G 幻影尘1G 高价收 人在铁桥",
+    "附魔师收材料 大棱光5G 幻影尘1G 有的M我",
+    "本人附魔，高价收大棱光 有的MM",
+    "自己做附魔，65法伤缺材料，高价收大棱光",
+    "收附魔图纸 十字军 65法伤 100治疗 15敏 价格美丽",
+    "收武器 十字军50G 65法伤100G",
+    "收[远古裁决]，65法伤的60G 十字军50G，白板40G MMM",
+    "收把好弓 附魔齐全的优先 MMM",
+    "高价收箱子，自己会开锁",
+    "高价收箱子，附魔十字军多少钱",
+    "传送门符文高价收 有的M我",
+    "公会收人，附魔代工免费，收各种材料",
 }
 
 for _, msg in ipairs(NON_AD_CASES) do
@@ -523,6 +554,11 @@ do
     local d2, k2 = C.CleanMessage(ICON_VARIANT_2)
     eq(d1, d2, "icon variants produce identical display text")
     eq(k1, k2, "icon variants produce identical dedupe keys")
+    for _, tag in ipairs({ "rt2", "RT2", "星形", "金币" }) do
+        local display, key = C.CleanMessage((ICON_VARIANT_2:gsub("圆形", tag)))
+        eq(display, d1, "same display text with {" .. tag .. "}")
+        eq(key, k1, "same dedupe key with {" .. tag .. "}")
+    end
     eq(d1, "良心附魔，附魔武器-十字军16G，灼热5G，恢复/启示/洞察，项链敏/力/法伤/防，披风 5敏/抗，胸甲 4属10智/耐，腕9力/耐/法/防，手套10敏/力/加速鞋子8移速/盾9耐其他MM",
         "icon variant display text")
 end

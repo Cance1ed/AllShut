@@ -76,11 +76,14 @@ end
 
 -- Every known icon / decorative bullet becomes a comma so the text after it
 -- stays separated: "|T...|t良心附魔|T...|t附魔武器" -> "良心附魔，附魔武器".
+-- Chat events carry an icon as a tag such as {rt2} or {圆形}, bubbles as |T...|t.
 local RAID_ICONS, DECOR_SYMBOLS = {}, {}
 for _, word in ipairs({
     "圆形", "大饼", "三角", "菱形", "紫菱", "方块", "月亮", "骷髅",
-    "十字", "红叉", "星星", "星",
+    "十字", "红叉", "星星", "星", "星形", "X", "x",
+    "金币", "橙色", "紫色", "绿色", "银色", "蓝色", "红色", "白色",
 }) do RAID_ICONS[word] = "，" end
+for i = 1, 8 do RAID_ICONS["rt" .. i], RAID_ICONS["RT" .. i] = "，", "，" end
 for _, symbol in ipairs({
     "●", "■", "◆", "◇", "★", "☆", "▲", "▼", "►", "▶", "※",
     "✿", "❀", "✦", "✧", "•", "◎", "○", "□", "△", "▽",
@@ -202,11 +205,31 @@ local CHAT_LIKE_PATTERNS = {
 }
 
 -- "收材料 / 收装备 / 高价收" posts are buyers, not service ads (unless the
--- line also carries explicit shop cues such as 在线营业 or 大水).
+-- line also carries explicit shop cues such as 在线营业 or 大水, or offers
+-- something besides, see OfferBesidePurchase).
 local BUYING_PATTERNS = {
     "^%s*收", "收购", "高价收", "诚收", "逃税收", "无限收", "收个", "收把",
     "收件", "收材料", "收各种", "收附魔", "收配方", "收图纸", "收卷轴",
 }
+-- Goods that explain why a buyer talks about enchants.
+local ENCHANT_GOODS = {
+    "附魔", "fm", "材料", "公式", "图纸", "配方", "卷轴", "尘", "精华", "碎片",
+    "棱光", "魔光", "水晶", "宝珠", "头腿", "法强", "法伤", "治疗", "十字军",
+    "启示", "洞察",
+}
+-- Only somebody who sells enchants writes these: shop words, an enchant linked
+-- from the profession window, or an enchant with its price ("十字军15G").
+local ENCHANTER_TERMS = {
+    "真人附魔", "活人附魔", "免费附魔", "手工", "代工", "全图纸", "图纸全", "图纸齐",
+    "附魔: 附魔", "要的m", "要的密", "要的来",
+}
+local ENCHANT_PRICES = {}
+for _, word in ipairs({
+    "附魔", "fm", "十字军", "灼热", "启示", "洞察", "法强", "法伤", "治疗",
+}) do
+    ENCHANT_PRICES[#ENCHANT_PRICES + 1] = word .. "[%s%]=:]*%d[%d%.]*%s*g"
+    ENCHANT_PRICES[#ENCHANT_PRICES + 1] = word .. "[%s%]=:]*%d[%d%.]*%s*金"
+end
 
 -- Broad shop-like clues used for extra scoring on messages that avoid the
 -- literal word "附魔". ("在线", "人在", "免费" are handled separately below
@@ -312,6 +335,7 @@ local CALL_ROLES_ANCHORED = Anchored({
 })
 local MAGE_GOODS_ANCHORED = Anchored({ "法师水", "法师门", "法师面包" })
 local SENTENCE_ENDS = { "，", "。", "；", "！", "？", ",", ";", "!", "?" }
+local PHRASE_ENDS = { " ", "~", "～", "】", "》" }   -- shouts use these as well
 local ROLE_SHORTHAND = {}
 for word in strgmatch("dps mt ot zs fz kbz qs fq cjq nq zqs sm ns yss dz lr fs ss "
     .. "ms am xd xt yd", "%a+") do
@@ -525,13 +549,18 @@ local function RoleFollows(s, pos)
         or not strfind(s, "^[a-z\228-\233]", stop + 1))
 end
 
+-- Where the first of the separators after pos is, but not behind `last`.
+local function FirstOf(s, separators, pos, last)
+    for i = 1, #separators do
+        last = mathmin(last, strfind(s, separators[i], pos, true) or last)
+    end
+    return last
+end
+
 -- A short description that ends in a class or role: "附魔药剂拉满的ZQS",
 -- "会开锁的DZ", "附魔齐全DPS".
 local function DescribesRole(s, pos)
-    local last = pos + 48
-    for i = 1, #SENTENCE_ENDS do
-        last = mathmin(last, strfind(s, SENTENCE_ENDS[i], pos, true) or last)
-    end
+    local last = FirstOf(s, SENTENCE_ENDS, pos, pos + 48)
     local at = strfind(s, "的", pos, true)
     while at and at < last do
         if RoleFollows(s, at + 3) then return true end
@@ -586,6 +615,39 @@ end
 -- Is this line looking for players?
 local function IsRecruiting(s)
     return HasOpenSlots(s) or hasAny(s, RECRUIT_TERMS) or CallsForRole(s) or IsRaidTalk(s)
+end
+
+-- Three or more enchants, or one of the shop signs above.
+local function SellsEnchants(s)
+    return CountNumericUnits(s, 3) >= 3 or countTerms(s, ENCHANT_EFFECT_TERMS, 3) >= 3
+        or hasAny(s, ENCHANTER_TERMS) or hasAnyPattern(s, ENCHANT_PRICES)
+end
+
+-- Shops buy things on the side: "...65法伤100G，另高价收箱子". Returns what a line
+-- with a purchase in it says besides, to be judged as a line of its own.
+local function OfferBesidePurchase(s)
+    local from = #s
+    for i = 1, #BUYING_PATTERNS do
+        from = mathmin(from, strfind(s, BUYING_PATTERNS[i]) or from)
+    end
+    local verb = strfind(s, "收", from, true)
+    local start = verb + (strfind(s, "^购", verb + 3) and 6 or 3)
+    local stop = FirstOf(s, SENTENCE_ENDS, start, FirstOf(s, PHRASE_ENDS, start, #s + 1))
+    local before, goods = strsub(s, 1, verb - 1), strsub(s, start, stop - 1)
+
+    -- Enchants named in front belong to the purchase when it is about materials
+    -- or recipes, or when the goods come first ("附魔材料 大棱光5G 高价收").
+    if goods == "" or hasAny(goods, ENCHANT_GOODS) then
+        return SellsEnchants(before) and before or ""
+    end
+    -- Behind it only a clear offer counts, and not even that when the purchase is
+    -- about gear: "收双手剑，十字军的加50G".
+    local after = strsub(s, stop)
+    if SellsEnchants(after) and not strfind(goods, "[", 1, true)
+        and not hasAny(goods, GEAR_WORDS) then
+        return before .. after
+    end
+    return before
 end
 
 local function EnchantScore(s, explicitEnchant, explicitBusiness, business, cued)
@@ -662,33 +724,8 @@ function Core.ParseKeywords(text)
     return out
 end
 
-local NO_OPTIONS = {}
-
---- Classify a raw chat message.
--- @param msg   message text (without sender/channel prefix)
--- @param opts  { enchant=bool, water=bool, lock=bool, buffRequest=bool,
---                extraList={...}, extraKeywords="a,b" }
--- @param info  optional result table to fill again instead of a new one
--- @return { ad=bool, enchant=bool, water=bool, lock=bool, buff=bool,
---           custom=bool, recruit=bool, escore=number, wscore=number }
-function Core.Classify(msg, opts, info)
-    opts = opts or NO_OPTIONS
-    info = info or {}
-    info.ad, info.enchant, info.water, info.lock = false, false, false, false
-    info.buff, info.custom, info.recruit, info.escore, info.wscore = false, false, false, 0, 0
-    if type(msg) ~= "string" or msg == "" then return info end
-
-    local s = MatchText(msg)
-    if s == "" then return info end
-
-    -- 1. Custom keywords always win, also over the checks below that keep
-    --    group calls, questions and buyers in normal chat.
-    local extras = opts.extraList
-    if not extras and opts.extraKeywords then
-        extras = Core.ParseKeywords(opts.extraKeywords)
-    end
-    if extras and hasAny(s, extras) then info.custom, info.ad = true, true end
-
+-- Steps 2 to 7 of Core.Classify: fills in the categories that the text belongs to.
+local function Judge(s, opts, info)
     -- 2. Explicit service markers.
     local explicitEnchant = hasAny(s, ENCHANT_EXPLICIT) or HasFM(s)
     local strongWater = hasAnyPattern(s, WATER_STRONG_PATTERNS)
@@ -708,39 +745,73 @@ function Core.Classify(msg, opts, info)
     if not (explicitEnchant or strongWater or bareWaterPrice or explicitBusiness)
         and IsGroupLike(s) then
         info.recruit = true
-        return info
+        return
     end
 
-    if not explicitBusiness and not buffHit then
-        -- 4. Questions and price checks ("十字军和法伤哪个好", "附魔多少钱")
+    local ordinary = not explicitBusiness and not buffHit
+    if ordinary and not strongWater and hasAnyPattern(s, BUYING_PATTERNS) then
+        -- 4. Buyers stay in normal chat, unless they also run a shop.
+        local offer = OfferBesidePurchase(s)
+        if offer ~= "" then Judge(offer, opts, info) end
+    else
+        -- 5. Questions and price checks ("十字军和法伤哪个好", "附魔多少钱")
         --    stay in normal chat unless the line also reads like a shop post.
         --    Explicit buff requests ("求个buff") bypass this gate; lockpicking
         --    questions ("开锁怎么练") do not.
-        if hasAnyPattern(s, CHAT_LIKE_PATTERNS) and not contact
+        if ordinary and hasAnyPattern(s, CHAT_LIKE_PATTERNS) and not contact
             and not hasAny(s, SHOP_CUES) then
-            return info
+            return
         end
-        if not strongWater and hasAnyPattern(s, BUYING_PATTERNS) then return info end
+
+        -- 6. Category scores.
+        if opts.enchant ~= false then
+            info.escore = EnchantScore(s, explicitEnchant, explicitBusiness, business, cued)
+            info.enchant = info.escore >= 6
+        end
+        if opts.water ~= false then
+            info.wscore = WaterScore(s, strongWater, bareWaterPrice, cued)
+            info.water = info.wscore >= 4
+        end
+        info.lock = lockHit
+        info.buff = buffHit
     end
 
-    -- 5. Category scores.
-    if opts.enchant ~= false then
-        info.escore = EnchantScore(s, explicitEnchant, explicitBusiness, business, cued)
-        info.enchant = info.escore >= 6
-    end
-    if opts.water ~= false then
-        info.wscore = WaterScore(s, strongWater, bareWaterPrice, cued)
-        info.water = info.wscore >= 4
-    end
-    info.lock = lockHit
-    info.buff = buffHit
-
-    -- 6. In a line that looks for players, 附魔, 大水 or 开锁 is what they should
+    -- 7. In a line that looks for players, 附魔, 大水 or 开锁 is what they should
     --    bring along, not a service.
-    if (info.enchant or info.water or lockHit) and not (buffHit or explicitBusiness)
+    if (info.enchant or info.water or info.lock) and not (buffHit or explicitBusiness)
         and IsRecruiting(s) then
         info.enchant, info.water, info.lock, info.recruit = false, false, false, true
     end
+end
+
+local NO_OPTIONS = {}
+
+--- Classify a raw chat message.
+-- @param msg   message text (without sender/channel prefix)
+-- @param opts  { enchant=bool, water=bool, lock=bool, buffRequest=bool,
+--                extraList={...}, extraKeywords="a,b" }
+-- @param info  optional result table to fill again instead of a new one
+-- @return { ad=bool, enchant=bool, water=bool, lock=bool, buff=bool,
+--           custom=bool, recruit=bool, escore=number, wscore=number }
+function Core.Classify(msg, opts, info)
+    opts = opts or NO_OPTIONS
+    info = info or {}
+    info.ad, info.enchant, info.water, info.lock = false, false, false, false
+    info.buff, info.custom, info.recruit, info.escore, info.wscore = false, false, false, 0, 0
+    if type(msg) ~= "string" or msg == "" then return info end
+
+    local s = MatchText(msg)
+    if s == "" then return info end
+
+    -- 1. Custom keywords always win, also over the checks that keep group calls,
+    --    questions and buyers in normal chat.
+    local extras = opts.extraList
+    if not extras and opts.extraKeywords then
+        extras = Core.ParseKeywords(opts.extraKeywords)
+    end
+    info.custom = extras ~= nil and hasAny(s, extras)
+
+    Judge(s, opts, info)
     info.ad = info.custom or info.enchant or info.water or info.lock or info.buff
     return info
 end

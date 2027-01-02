@@ -594,6 +594,34 @@ do
     eq(#W.bubbles, 2, "second link bubble created")
     check(W.bubbles[2].outer._hideCount >= 1 and W.bubbles[2].overlay._hideCount >= 1,
         "duplicate link bubble hidden even when bubble text has no hyperlink markup")
+
+    -- An icon is a tag in the chat event and a picture in the bubble.
+    W.bubbleDisplayText = function(text)
+        return (text:gsub("{[^{}]+}", "|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_2:0|t"))
+    end
+    -- Screenshot: two enchanters who also buy chests. Nothing of theirs was moved.
+    W.bubbles = {}
+    adN = #AdLines()
+    gN = #W.LinesOf(1)
+    W.Deliver("CHAT_MSG_YELL", "~纯手工~附魔~可定制搭配，声望附魔齐全。法师传送上门附魔~送吃喝送门~祝各位游戏愉快，天天见紫{圆形}不附魔也送吃喝~新手答疑~《喵喵附魔》另高价收箱子~今日十字军15G!!!", "收箱子的附魔师", nil)
+    W.Deliver("CHAT_MSG_YELL", "真人附魔/代工 十字军17G/复灼热4G/启示恢复洞察胸10智10耐-腕65法伤100G 手10敏15力5药矿10剥皮 1速-鞋7耐7敏8移速，25敏44G15敏4属性44G/16法伤9智9力9防等-盾9耐-披风5敏5抗70护甲-副手项链回收各种箱", "回收箱子的附魔师", nil)
+    eq(#AdLines(), adN + 2, "both enchanters who also buy chests are moved to the ad tab")
+    eq(#W.LinesOf(1), gN, "and are gone from 综合")
+    W.Advance(0)
+    check(not W.bubbles[1].outer:IsShown() and not W.bubbles[2].outer:IsShown(),
+        "both of their bubbles are hidden")
+
+    -- The bubble of a repeated ordinary yell goes as well, whatever the tag.
+    for i, tag in ipairs({ "{圆形}", "{rt6}", "{RT6}", "{星形}", "{金币}" }) do
+        W.bubbles = {}
+        local shout = tag .. "今晚八点铁炉堡合影留念第" .. i .. "期" .. tag
+        W.Deliver("CHAT_MSG_YELL", shout, "图标气泡", nil)
+        W.Advance(5)
+        check(W.bubbles[1].outer:IsShown(), "the first yell with " .. tag .. " keeps its bubble")
+        W.Deliver("CHAT_MSG_YELL", shout, "图标气泡", nil)
+        W.Advance(0)
+        check(not W.bubbles[2].outer:IsShown(), "the bubble of the repeated yell with " .. tag .. " is hidden")
+    end
     W.bubbleDisplayText = nil
 
     -- The engine may build a brand-new bubble a while after the chat event.
